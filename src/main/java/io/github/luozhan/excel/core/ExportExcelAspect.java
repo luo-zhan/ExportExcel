@@ -1,9 +1,6 @@
 package io.github.luozhan.excel.core;
 
-import io.github.luozhan.excel.core.ExcelContext.CursorState;
-import io.github.luozhan.excel.cursor.CursorMetadata;
-import io.github.luozhan.excel.cursor.CursorMetadataResolver;
-import io.github.luozhan.excel.cursor.CursorPaginationInterceptor;
+import io.github.luozhan.excel.cursor.*;
 import io.github.luozhan.excel.paramhandle.req.PageParamHandler;
 import io.github.luozhan.excel.paramhandle.req.PageParamProxy;
 import lombok.AllArgsConstructor;
@@ -93,7 +90,7 @@ public class ExportExcelAspect {
         ServletRequestAttributes attributes = (ServletRequestAttributes) Objects.requireNonNull(RequestContextHolder.getRequestAttributes());
         HttpServletRequest request = attributes.getRequest();
         HttpServletResponse response = Objects.requireNonNull(attributes.getResponse());
-        if (!ExcelContext.isActive()) {
+        if (!ExcelContext.isActive(request)) {
             // 非导出请求，放行
             return point.proceed();
         }
@@ -150,7 +147,7 @@ public class ExportExcelAspect {
                                   MethodParameter returnType) throws Throwable {
         try (ExcelWriter excelWriter = newExcelWriter(voClass, response)) {
             WriteSheet writeSheet = FesodSheet.writerSheet(sheetName).build();
-            ExcelContext.activateCursorMode(metadata.dbColumns(), metadata.voFieldNames(), batchSize,
+            CursorContext.activate(metadata.dbColumns(), metadata.voFieldNames(), batchSize,
                     voClass, metadata.entityClass());
             long totalCount = 0;
             try {
@@ -165,18 +162,18 @@ public class ExportExcelAspect {
                     if (data.size() < batchSize) {
                         break;
                     }
-                    CursorState state = ExcelContext.get();
+                    CursorState state = CursorContext.get();
                     Object[] lastIds = metadata.extractLastIdsFromBatch(data, state.getStartIndex());
-                    ExcelContext.updateLastIds(lastIds);
+                    CursorContext.updateLastIds(lastIds);
                     if (log.isDebugEnabled()) {
-                        log.debug("游标分页导出进度：已写入{}条，当前lastIds={}", totalCount, Arrays.toString(ExcelContext.get().getLastIds()));
+                        log.debug("游标分页导出进度：已写入{}条，当前lastIds={}", totalCount, Arrays.toString(CursorContext.get().getLastIds()));
                     }
                 }
                 log.info("游标分页导出完成，总数据量：{}条", totalCount);
             } catch (Exception e) {
                 writeAbortedTip(excelWriter, writeSheet, e);
             } finally {
-                ExcelContext.clear();
+                CursorContext.clear();
             }
         }
     }

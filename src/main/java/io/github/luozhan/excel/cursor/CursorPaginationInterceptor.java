@@ -1,6 +1,5 @@
 package io.github.luozhan.excel.cursor;
 
-import io.github.luozhan.excel.core.ExcelContext;
 import net.sf.jsqlparser.expression.Expression;
 import net.sf.jsqlparser.expression.JdbcParameter;
 import net.sf.jsqlparser.expression.LongValue;
@@ -30,7 +29,7 @@ import java.util.List;
 /**
  * 游标分页拦截器
  * <p>
- * 仅在 {@link ExcelContext} 激活时（Excel导出场景）生效，对普通查询零影响。
+ * 仅在 {@link CursorContext} 激活时（Excel导出场景）生效，对普通查询零影响。
  * 拦截 Executor.query（6 参数签名），在 SQL 进入 StatementHandler 前用 JSqlParser AST 改写，
  * 自动处理子查询、UNION、字符串字面量、注释等边界场景。
  * <p>
@@ -58,7 +57,7 @@ public class CursorPaginationInterceptor implements Interceptor {
 
     @Override
     public Object intercept(Invocation invocation) throws Throwable {
-        ExcelContext.CursorState state = ExcelContext.get();
+        CursorState state = CursorContext.get();
         if (state == null) {
             // 游标未激活，直接放行
             return invocation.proceed();
@@ -337,10 +336,10 @@ public class CursorPaginationInterceptor implements Interceptor {
      * 判断当前 MappedStatement 是否为本次游标导出需要改写的目标 SQL。
      * <p>
      * 匹配规则（满足其一即可）：
-     * 1. MappedStatement 的返回类型等于 {@link ExcelContext.CursorState#getVoClass()}
-     * 2. MappedStatement 的返回类型等于 {@link ExcelContext.CursorState#getEntityClass()}
+     * 1. MappedStatement 的返回类型等于 {@link CursorState#getVoClass()}
+     * 2. MappedStatement 的返回类型等于 {@link CursorState#getEntityClass()}
      */
-    private boolean shouldRewrite(MappedStatement ms, ExcelContext.CursorState state) {
+    private boolean shouldRewrite(MappedStatement ms, CursorState state) {
         Class<?> resultType = extractResultType(ms);
         if (resultType == null || state == null) {
             return false;

@@ -5,12 +5,10 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.web.servlet.HandlerExecutionChain;
-import org.springframework.web.servlet.HandlerInterceptor;
 import org.springframework.web.servlet.HandlerMapping;
 import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping;
 
 import javax.servlet.http.HttpServletRequest;
-import javax.servlet.http.HttpServletResponse;
 
 /**
  * Excel导出HandlerMapping
@@ -29,21 +27,6 @@ public class ExportHandlerMapping implements HandlerMapping {
     private static final String EXPORT_SUFFIX = "/export";
 
     private final RequestMappingHandlerMapping requestMappingHandlerMapping;
-
-    public static final HandlerInterceptor EXCEL_CONTEXT_INTERCEPTOR = new HandlerInterceptor() {
-        @Override
-        public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
-            // 激活导出，后续AOP通过这个状态判断
-            ExcelContext.active();
-            return true;
-        }
-
-        @Override
-        public void afterCompletion(HttpServletRequest request, HttpServletResponse response, Object handler, Exception ex) {
-            ExcelContext.clear();
-        }
-    };
-
 
     @Override
     public HandlerExecutionChain getHandler(HttpServletRequest request) throws Exception {
@@ -66,8 +49,8 @@ public class ExportHandlerMapping implements HandlerMapping {
             return null;
         }
         log.info("📤 导出请求转发成功：{} → 映射到原生接口 {}", path, originalPath);
-        // 添加拦截器，保证导出完成后清空状态
-        chain.addInterceptor(EXCEL_CONTEXT_INTERCEPTOR);
+        // 标记当前请求为导出请求，属性随请求自动销毁，无需显式清理
+        ExcelContext.activate(request);
         return chain;
     }
 
