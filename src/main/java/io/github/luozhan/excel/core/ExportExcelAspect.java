@@ -97,46 +97,43 @@ public class ExportExcelAspect {
             // 非导出请求，放行
             return point.proceed();
         }
-        try {
-            Method method = ((MethodSignature) point.getSignature()).getMethod();
-            // 文件名，优先请求参数，其次使用注解配置
-            String fileName = request.getParameter(FILE_NAME_KEYWORDS);
-            fileName = URLEncoder.encode(fileName != null ? fileName : exportExcel.fileName(), StandardCharsets.UTF_8.name());
-            String sheetName = exportExcel.sheetName();
+        Method method = ((MethodSignature) point.getSignature()).getMethod();
+        // 文件名，优先请求参数，其次使用注解配置
+        String fileName = request.getParameter(FILE_NAME_KEYWORDS);
+        fileName = URLEncoder.encode(fileName != null ? fileName : exportExcel.fileName(), StandardCharsets.UTF_8.name());
+        String sheetName = exportExcel.sheetName();
 
-            Class<?> voClass = getActualVoType(method);
-            int batchSize = exportExcel.batchSize();
-            long maxSize = exportExcel.limit();
-            CursorMetadata cursorMetadata = cursorMetadataResolver.resolve(voClass);
-            boolean useCursor = cursorMetadata != null;
-            if (useCursor && cursorInterceptorProvider.getIfAvailable() == null) {
-                // 游标分页模式：VO中配置了@CursorClass、@CursorField 且 CursorPaginationInterceptor 已注册时启用
-                log.warn("当前环境未使用mybatis，CursorPaginationInterceptor未生效, 无法开启游标分页导出，已降级为传统分页导出！");
-                useCursor = false;
-            }
-            PageParamProxy<?> pageParamProxy = findPageableParam(point.getArgs());
-            boolean isPageQuery = pageParamProxy != null;
-            MethodParameter returnType = new MethodParameter(method, -1);
-            // 设置响应头
-            setExcelResponse(response, fileName);
-            if (useCursor) {
-                // 1、游标分页：将 pageSize 设为 -1，使 MyBatis-Plus 分页拦截器跳过
-                if (isPageQuery) {
-                    pageParamProxy.setPageParam(1, -1);
-                }
-                cursorBatchWrite(point, batchSize, maxSize, voClass, cursorMetadata, sheetName, request, response, returnType);
-            } else if (isPageQuery) {
-                // 2、传统分页
-                batchWrite(point, pageParamProxy, batchSize, maxSize, voClass, sheetName, request, response, returnType);
-            } else {
-                // 3、一次性全量导出
-                log.debug("进行一次性全量导出");
-                fullWrite(point, voClass, maxSize, sheetName, request, response, returnType);
-            }
-            return null;
-        } finally {
-            ExcelContext.clear();
+        Class<?> voClass = getActualVoType(method);
+        int batchSize = exportExcel.batchSize();
+        long maxSize = exportExcel.limit();
+        CursorMetadata cursorMetadata = cursorMetadataResolver.resolve(voClass);
+        boolean useCursor = cursorMetadata != null;
+        if (useCursor && cursorInterceptorProvider.getIfAvailable() == null) {
+            // 游标分页模式：VO中配置了@CursorClass、@CursorField 且 CursorPaginationInterceptor 已注册时启用
+            log.warn("当前环境未使用mybatis，CursorPaginationInterceptor未生效, 无法开启游标分页导出，已降级为传统分页导出！");
+            useCursor = false;
         }
+        PageParamProxy<?> pageParamProxy = findPageableParam(point.getArgs());
+        boolean isPageQuery = pageParamProxy != null;
+        MethodParameter returnType = new MethodParameter(method, -1);
+        // 设置响应头
+        setExcelResponse(response, fileName);
+        if (useCursor) {
+            // 1、游标分页：将 pageSize 设为 -1，使 MyBatis-Plus 分页拦截器跳过
+            if (isPageQuery) {
+                pageParamProxy.setPageParam(1, -1);
+            }
+            cursorBatchWrite(point, batchSize, maxSize, voClass, cursorMetadata, sheetName, request, response, returnType);
+        } else if (isPageQuery) {
+            // 2、传统分页
+            batchWrite(point, pageParamProxy, batchSize, maxSize, voClass, sheetName, request, response, returnType);
+        } else {
+            // 3、一次性全量导出
+            log.debug("进行一次性全量导出");
+            fullWrite(point, voClass, maxSize, sheetName, request, response, returnType);
+        }
+        return null;
+
     }
 
     /**
@@ -178,6 +175,8 @@ public class ExportExcelAspect {
                 log.info("游标分页导出完成，总数据量：{}条", totalCount);
             } catch (Exception e) {
                 writeAbortedTip(excelWriter, writeSheet, e);
+            } finally {
+                ExcelContext.clear();
             }
         }
     }
