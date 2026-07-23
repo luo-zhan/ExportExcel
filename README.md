@@ -6,6 +6,10 @@
 ![Maven](https://img.shields.io/badge/Maven-Build-C71A36?logo=apachemaven&logoColor=white)
 ![License](https://img.shields.io/badge/License-Apache%20License%202.0-blue)
 
+<p align="center">
+  <img src="./assets/readme/hero.svg" width="900" alt="Export Excel：在现有查询接口加 @ExportExcel 注解，前端 URL 追加 /export 即可零侵入导出为 Excel">
+</p>
+
 基于 [Apache Fesod](https://github.com/apache/fesod) 的 Spring Boot Excel 导出组件。在现有查询接口上添加 `@ExportExcel`
 ，前端把原 URL 改为 `/export` 后缀即可触发导出，无需改动业务代码。
 
@@ -297,6 +301,10 @@ http://localhost:8080/page/export
 ```
 
 ## 实现说明
+
+<p align="center">
+  <img src="./assets/readme/workflow.svg" width="900" alt="零侵入导出链路：请求追加 /export，ExportHandlerMapping 重写路径，ExportExcelAspect 分批查询，Apache Fesod 流式写入 xlsx，游标分页模式下由 MyBatis 拦截器改写 SQL">
+</p>
 
 本组件采用自定义 `HandlerMapping` + 注解 AOP 实现：
 
