@@ -303,7 +303,7 @@ public class ExportExcelAspect {
 
     private void checkMaxSize(long currentSize, long maxSize) {
         if (maxSize > 0 && currentSize > maxSize) {
-            throw new IllegalArgumentException("导出数据量超过限制，当前" + currentSize + "条");
+            throw new IllegalArgumentException("导出数据量超过限制，最大允许" + maxSize + "条");
         }
     }
 
