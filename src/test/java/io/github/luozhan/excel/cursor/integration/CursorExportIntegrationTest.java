@@ -2,10 +2,7 @@ package io.github.luozhan.excel.cursor.integration;
 
 import io.github.luozhan.excel.core.ExportExcel;
 import org.apache.ibatis.session.SqlSessionFactory;
-import org.apache.poi.ss.usermodel.Row;
-import org.apache.poi.ss.usermodel.Sheet;
-import org.apache.poi.ss.usermodel.Workbook;
-import org.apache.poi.ss.usermodel.WorkbookFactory;
+import org.apache.poi.ss.usermodel.*;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mybatis.spring.annotation.MapperScan;
@@ -141,6 +138,34 @@ public class CursorExportIntegrationTest {
                         containsString("attachment;filename=")));
     }
 
+    @Test
+    @DisplayName("防护：VO与Mapper返回类型不一致且未配置@CursorEntity时应快速失败而非无限循环")
+    void shouldFailFastWhenCursorEntityMisconfigured() throws Exception {
+        TestConfig.mismatchQueryCount.set(0);
+        mockMvc.perform(get("/mismatch-demo/export"))
+                .andExpect(status().isOk())
+                .andExpect(result -> {
+                    // 核心断言：首批查询后立即终止，不会拿无 LIMIT 的全量 SQL 反复查询
+                    assertEquals(1, TestConfig.mismatchQueryCount.get(),
+                            "游标未生效应在首批后立即终止，实际查询次数：" + TestConfig.mismatchQueryCount.get());
+                    // Excel 中应写入可诊断的错误提示
+                    byte[] content = result.getResponse().getContentAsByteArray();
+                    try (Workbook workbook = WorkbookFactory.create(new ByteArrayInputStream(content))) {
+                        Sheet sheet = workbook.getSheetAt(0);
+                        boolean hasTip = false;
+                        for (Row row : sheet) {
+                            for (Cell cell : row) {
+                                if (cell.getCellType() == CellType.STRING
+                                        && cell.getStringCellValue().contains("游标分页未生效")) {
+                                    hasTip = true;
+                                }
+                            }
+                        }
+                        assertTrue(hasTip, "Excel 中应包含游标未生效的错误提示");
+                    }
+                });
+    }
+
     /**
      * 测试专用上下文：提供 /cursor-demo 接口并记录调用次数。
      */
@@ -155,6 +180,11 @@ public class CursorExportIntegrationTest {
          */
         static final ThreadLocal<Integer> cursorQueryCount = ThreadLocal.withInitial(() -> 0);
 
+        /**
+         * 记录 {@code /mismatch-demo} 的查询次数，验证游标未生效时不会无限循环
+         */
+        static final ThreadLocal<Integer> mismatchQueryCount = ThreadLocal.withInitial(() -> 0);
+
         @Autowired
         private CursorDemoMapper cursorDemoMapper;
 
@@ -163,6 +193,18 @@ public class CursorExportIntegrationTest {
         public List<CursorDemoVO> cursorDemo() {
             cursorQueryCount.set(cursorQueryCount.get() + 1);
             return cursorDemoMapper.selectAll();
+        }
+
+        /**
+         * 模拟误配场景：声明返回 {@link MismatchDemoVO}（未配置 @CursorEntity），
+         * 但 Mapper 实际返回 {@link CursorDemoVO}，拦截器因类型不匹配不会改写 SQL。
+         */
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        @GetMapping("/mismatch-demo")
+        @ExportExcel(fileName = "误配游标导出", batchSize = 10)
+        public List<MismatchDemoVO> mismatchDemo() {
+            mismatchQueryCount.set(mismatchQueryCount.get() + 1);
+            return (List) cursorDemoMapper.selectAll();
         }
     }
 }

@@ -121,6 +121,7 @@ public class ExportExcelAspect {
         }
         PageParamProxy<?> pageParamProxy = findPageableParam(point.getArgs());
         boolean isPageQuery = pageParamProxy != null;
+        log.info("进行导出，文件名：{}，是否分页查询：{}，是否使用游标分页：{}", fileName, isPageQuery, useCursor);
         MethodParameter returnType = new MethodParameter(method, -1);
         // 设置响应头
         setExcelResponse(response, fileName);
@@ -162,17 +163,21 @@ public class ExportExcelAspect {
             long totalCount = 0;
             try {
                 while (true) {
+                    CursorState state = CursorContext.get();
+                    // 每批查询前重置改写标记，查询后据此校验游标分页真实生效
+                    state.setSqlRewritten(false);
                     List<?> data = fetchBatch(point, returnType, request, response);
                     if (data.isEmpty()) {
                         break;
                     }
+                    // 防护：目标 SQL 未被改写（无 LIMIT 全量查询）时立即终止，避免同一条全量 SQL 被无限循环执行
+                    verifyCursorRewriteEffective(state);
                     totalCount += data.size();
                     checkMaxSize(totalCount, maxSize);
                     excelWriter.write(data, writeSheet);
                     if (data.size() < batchSize) {
                         break;
                     }
-                    CursorState state = CursorContext.get();
                     Object[] lastIds = metadata.extractLastIdsFromBatch(data, state.getStartIndex());
                     CursorContext.updateLastIds(lastIds);
                     if (log.isDebugEnabled()) {
@@ -186,6 +191,31 @@ public class ExportExcelAspect {
                 CursorContext.clear();
             }
         }
+    }
+
+    /**
+     * 校验本批次目标 SQL 确实被游标拦截器改写过（已追加 LIMIT）。
+     * <p>
+     * 未改写意味着刚才执行的是无 LIMIT 的全量查询，若继续循环会反复执行同一条全量 SQL，
+     * 必须快速失败并给出可行的排查指引。典型误配：VO 与 Mapper 返回实体不一致但 @CursorEntity 未配置。
+     */
+    private void verifyCursorRewriteEffective(CursorState state) {
+        if (state.isSqlRewritten()) {
+            return;
+        }
+        StringBuilder msg = new StringBuilder("游标分页未生效：本批次查询 SQL 未被改写（无 LIMIT 全量查询），已终止导出。");
+        if (!state.getSkippedResultTypes().isEmpty()) {
+            msg.append("拦截到的 Mapper 返回类型 ").append(state.getSkippedResultTypes())
+                    .append(" 与导出 VO[").append(state.getVoClass().getName())
+                    .append("]、@CursorEntity[").append(state.getEntityClass() == null || state.getEntityClass() == Void.class ? "未配置" : state.getEntityClass().getName())
+                    .append("]均不匹配，请在 VO 上通过 @CursorEntity 指定 Mapper 实际返回的实体类型。");
+        } else {
+            msg.append("拦截器未命中任何查询，请检查：1) CursorPaginationInterceptor 是否已注册到执行该 SQL 的 SqlSessionFactory（多数据源/手动构建时易遗漏）；")
+                    .append("2) 查询是否在异步线程执行导致 ThreadLocal 上下文失效；")
+                    .append("3) SQL 是否为 UNION 等无法改写的结构或解析失败（见 WARN 日志）。");
+        }
+        log.error(msg.toString());
+        throw new IllegalStateException(msg.toString());
     }
 
     /**

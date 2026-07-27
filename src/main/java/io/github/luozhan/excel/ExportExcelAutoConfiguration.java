@@ -23,11 +23,18 @@ import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandl
 
 /**
  * ExportExcel自动配置
+ * <p>
+ * 声明在 MyBatis / MyBatis-Plus 自动配置之后加载，
+ * 确保 {@code @ConditionalOnBean(SqlSessionFactory.class)} 评估时 SqlSessionFactory 已注册，
+ * 避免因自动配置顺序问题导致游标拦截器被静默跳过。
  *
  * @author luozhan
  * @since 2026-05-04
  */
-@AutoConfiguration
+@AutoConfiguration(afterName = {
+        "com.baomidou.mybatisplus.autoconfigure.MybatisPlusAutoConfiguration",
+        "org.mybatis.spring.boot.autoconfigure.MybatisAutoConfiguration"
+})
 @Import(ExportExcelAspect.class)
 public class ExportExcelAutoConfiguration {
 

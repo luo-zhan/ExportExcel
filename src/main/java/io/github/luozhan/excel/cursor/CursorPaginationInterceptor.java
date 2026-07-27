@@ -68,6 +68,8 @@ public class CursorPaginationInterceptor implements Interceptor {
         Object parameter = args[1];
 
         if (!shouldRewrite(ms, state)) {
+            // 记录不匹配的返回类型，供 AOP 在游标未生效时给出精确诊断（典型误配：@CursorEntity 未配置）
+            state.recordSkippedResultType(extractResultType(ms));
             if (log.isDebugEnabled()) {
                 log.debug("游标分页上下文激活，但当前 SQL 返回类型不匹配目标 VO/Entity，直接放行：{}", ms.getId());
             }
@@ -110,6 +112,8 @@ public class CursorPaginationInterceptor implements Interceptor {
             // 用新 BoundSql 包装一个新的 MappedStatement，替换 args[0]，
             // 下游 CachingExecutor 调 ms.getBoundSql(...) / createCacheKey(...) 都将基于新 SQL
             args[0] = wrapMappedStatement(ms, newBoundSql);
+            // 标记本批次改写成功，供 AOP 校验游标分页真实生效
+            state.setSqlRewritten(true);
 
             if (log.isDebugEnabled()) {
                 String op = desc ? "<" : ">";
@@ -238,7 +242,9 @@ public class CursorPaginationInterceptor implements Interceptor {
     private String joinLastIds(Object[] lastIds) {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < lastIds.length; i++) {
-            if (i > 0) sb.append(",");
+            if (i > 0) {
+                sb.append(",");
+            }
             sb.append(lastIds[i]);
         }
         return sb.toString();
