@@ -39,6 +39,8 @@ import java.io.IOException;
 import java.lang.reflect.Method;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -57,6 +59,11 @@ import java.util.Objects;
 public class ExportExcelAspect {
 
     private static final String FILE_NAME_KEYWORDS = "fileName";
+
+    /**
+     * 文件名时间戳格式：年月日时分秒毫秒
+     */
+    private static final DateTimeFormatter FILE_NAME_TIME_FORMATTER = DateTimeFormatter.ofPattern("yyyyMMddHHmmssSSS");
 
     private ConversionService mvcConversionService;
 
@@ -98,6 +105,8 @@ public class ExportExcelAspect {
         // 文件名，优先请求参数，其次使用注解配置
         String fileName = request.getParameter(FILE_NAME_KEYWORDS);
         fileName = URLEncoder.encode(fileName != null ? fileName : exportExcel.fileName(), StandardCharsets.UTF_8.name());
+        // 文件名时间戳
+        fileName = fileName + "-" + LocalDateTime.now().format(FILE_NAME_TIME_FORMATTER);
         String sheetName = exportExcel.sheetName();
 
         Class<?> voClass = getActualVoType(method);
@@ -115,6 +124,7 @@ public class ExportExcelAspect {
         MethodParameter returnType = new MethodParameter(method, -1);
         // 设置响应头
         setExcelResponse(response, fileName);
+        response.flushBuffer(); // 先把 header 发出
         if (useCursor) {
             // 1、游标分页：将 pageSize 设为 -1，使 MyBatis-Plus 分页拦截器跳过
             if (isPageQuery) {
