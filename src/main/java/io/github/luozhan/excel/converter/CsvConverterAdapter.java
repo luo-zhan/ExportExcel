@@ -7,7 +7,7 @@ import org.apache.fesod.sheet.enums.CellDataTypeEnum;
 import org.apache.fesod.sheet.metadata.data.WriteCellData;
 
 /**
- * CSV 转换器注册 key 适配器。
+ * CSV 转换器注册 key 适配器
  * <p>
  * Fesod 写 CSV 时会强制把目标单元格类型设为 STRING，并按 (JavaType, STRING) 查找转换器
  * （见 AbstractExcelWriteExecutor#doConvert 的 "csv is converted to string by default" 分支）；
@@ -40,7 +40,13 @@ public class CsvConverterAdapter<T> implements Converter<T> {
 
     @Override
     public WriteCellData<?> convertToExcelData(WriteConverterContext<T> context) throws Exception {
-        return delegate.convertToExcelData(context);
+        WriteCellData<?> cellData = delegate.convertToExcelData(context);
+        if (cellData == null || cellData.getType() == null) {
+            // 兜底：委托转换器返回 null 或无类型时写空单元格，避免 Fesod 抛出
+            // "Convert data: return is null or return type is null" 导致整个导出失败
+            return new WriteCellData<>(CellDataTypeEnum.EMPTY);
+        }
+        return cellData;
     }
 
     @Override
