@@ -1,6 +1,7 @@
 package io.github.luozhan.excel.cursor.integration;
 
 import io.github.luozhan.excel.core.ExportExcel;
+import io.github.luozhan.excel.core.ExportType;
 import org.apache.ibatis.session.SqlSessionFactory;
 import org.apache.poi.ss.usermodel.*;
 import org.junit.jupiter.api.DisplayName;
@@ -17,6 +18,7 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 import static org.hamcrest.Matchers.containsString;
@@ -139,6 +141,32 @@ public class CursorExportIntegrationTest {
     }
 
     @Test
+    @DisplayName("游标分页 + CSV：分批查询并流式写出全量数据")
+    void shouldExportCsvViaCursorPagination() throws Exception {
+        TestConfig.csvCursorQueryCount.set(0);
+        mockMvc.perform(get("/cursor-demo-csv/export"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Content-Type", containsString("text/csv")))
+                .andExpect(header().string("Content-Disposition", containsString(".csv")))
+                .andExpect(result -> {
+                    byte[] content = result.getResponse().getContentAsByteArray();
+                    // 跳过 UTF-8 BOM 后解析文本
+                    String csv = new String(content, 3, content.length - 3, StandardCharsets.UTF_8);
+                    String[] lines = csv.split("\\r?\\n");
+                    assertEquals(TOTAL_ROWS + 1, lines.length,
+                            "CSV 应包含 1 行表头 + 全量 " + TOTAL_ROWS + " 条数据");
+                    // 首列为 ID，验证游标分页按 id 升序导出
+                    assertTrue(lines[1].startsWith("1,"), "首行数据 id 应为 1，实际：" + lines[1]);
+                    assertTrue(lines[TOTAL_ROWS].startsWith(TOTAL_ROWS + ","),
+                            "末行数据 id 应为 " + TOTAL_ROWS + "，实际：" + lines[TOTAL_ROWS]);
+                });
+        // 游标分批拉取在 CSV 格式下同样生效
+        assertEquals(EXPECTED_QUERY_COUNT, TestConfig.csvCursorQueryCount.get(),
+                TOTAL_ROWS + " 条数据/batchSize=" + BATCH_SIZE
+                        + "，应查询 " + EXPECTED_QUERY_COUNT + " 次（含最后一次空查询）");
+    }
+
+    @Test
     @DisplayName("防护：VO与Mapper返回类型不一致且未配置@CursorEntity时应快速失败而非无限循环")
     void shouldFailFastWhenCursorEntityMisconfigured() throws Exception {
         TestConfig.mismatchQueryCount.set(0);
@@ -185,6 +213,11 @@ public class CursorExportIntegrationTest {
          */
         static final ThreadLocal<Integer> mismatchQueryCount = ThreadLocal.withInitial(() -> 0);
 
+        /**
+         * 记录 {@code /cursor-demo-csv} 被拦截器驱动执行查询的次数
+         */
+        static final ThreadLocal<Integer> csvCursorQueryCount = ThreadLocal.withInitial(() -> 0);
+
         @Autowired
         private CursorDemoMapper cursorDemoMapper;
 
@@ -192,6 +225,13 @@ public class CursorExportIntegrationTest {
         @ExportExcel(fileName = "游标分页测试", batchSize = 10, limit = 200)
         public List<CursorDemoVO> cursorDemo() {
             cursorQueryCount.set(cursorQueryCount.get() + 1);
+            return cursorDemoMapper.selectAll();
+        }
+
+        @GetMapping("/cursor-demo-csv")
+        @ExportExcel(fileName = "游标CSV导出", batchSize = 10, limit = 200, type = ExportType.CSV)
+        public List<CursorDemoVO> cursorDemoCsv() {
+            csvCursorQueryCount.set(csvCursorQueryCount.get() + 1);
             return cursorDemoMapper.selectAll();
         }
 

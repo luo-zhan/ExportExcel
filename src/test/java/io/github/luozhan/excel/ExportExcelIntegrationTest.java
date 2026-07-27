@@ -1,6 +1,8 @@
 package io.github.luozhan.excel;
 
+import io.github.luozhan.excel.converter.BooleanToChineseConverter;
 import io.github.luozhan.excel.core.ExportExcel;
+import io.github.luozhan.excel.core.ExportType;
 import io.github.luozhan.excel.cursor.integration.CursorExportIntegrationTest;
 import io.github.luozhan.excel.integration.DemoMapper;
 import io.github.luozhan.excel.integration.SimpleDemoVO;
@@ -16,6 +18,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
@@ -25,6 +28,7 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -186,6 +190,35 @@ class ExportExcelIntegrationTest {
                 "异常信息应包含「导出数据量超过限制」，实际：" + cause.getMessage());
     }
 
+    @Test
+    @DisplayName("type=CSV 时应导出 CSV 文件（BOM+表头+全量数据）")
+    void shouldExportCsvWhenTypeIsCsv() throws Exception {
+        mockMvc.perform(get("/list-csv/export"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Content-Type", containsString("text/csv")))
+                .andExpect(header().string("Content-Disposition", containsString("attachment;filename=")))
+                .andExpect(header().string("Content-Disposition", containsString(".csv")))
+                .andExpect(result -> {
+                    byte[] content = result.getResponse().getContentAsByteArray();
+                    assertTrue(content.length > 3, "导出的 CSV 内容不应为空");
+                    // UTF-8 BOM，保证 Excel 直接打开中文不乱码
+                    assertEquals((byte) 0xEF, content[0], "CSV 应以 UTF-8 BOM 开头");
+                    assertEquals((byte) 0xBB, content[1], "CSV 应以 UTF-8 BOM 开头");
+                    assertEquals((byte) 0xBF, content[2], "CSV 应以 UTF-8 BOM 开头");
+
+                    String csv = new String(content, 3, content.length - 3, StandardCharsets.UTF_8);
+                    String[] lines = csv.split("\\r?\\n");
+                    assertEquals(TOTAL_ROWS + 1, lines.length, "CSV 应包含 1 行表头 + 全量数据");
+                    // 表头：Swagger 注解列名替换 + @ExcelProperty 列名均应生效
+                    assertTrue(lines[0].contains("员工姓名"), "表头应包含 Swagger 列名「员工姓名」，实际：" + lines[0]);
+                    assertTrue(lines[0].contains("年龄"), "表头应包含 @ExcelProperty 列名「年龄」，实际：" + lines[0]);
+                    assertTrue(lines[1].contains("张三"), "首行数据应包含「张三」，实际：" + lines[1]);
+                    // 自定义转换器在 CSV 下同样生效：Boolean 应转为「是/否」而非 true/false
+                    assertTrue(lines[1].contains(",是,"), "张三 active=true 应转为「是」，实际：" + lines[1]);
+                    assertTrue(lines[2].contains(",否,"), "李四 active=false 应转为「否」，实际：" + lines[2]);
+                });
+    }
+
     /**
      * 测试专用上下文。提供 4 个接口覆盖不同场景，数据读自 {@link DemoMapper}。
      */
@@ -202,6 +235,14 @@ class ExportExcelIntegrationTest {
 
         @Autowired
         private DemoMapper demoMapper;
+
+        /**
+         * 注册 Boolean->是/否 转换器（模拟用户项目的典型用法），验证在 xlsx / CSV 下均生效
+         */
+        @Bean
+        public BooleanToChineseConverter booleanToChineseConverter() {
+            return new BooleanToChineseConverter();
+        }
 
         @GetMapping("/list")
         @ExportExcel(fileName = "测试导出")
@@ -228,6 +269,12 @@ class ExportExcelIntegrationTest {
         @GetMapping("/exceed-max")
         @ExportExcel(fileName = "超限导出", limit = 1)
         public List<SimpleDemoVO> exceedMax() {
+            return demoMapper.selectAll();
+        }
+
+        @GetMapping("/list-csv")
+        @ExportExcel(fileName = "CSV导出", type = ExportType.CSV)
+        public List<SimpleDemoVO> listCsv() {
             return demoMapper.selectAll();
         }
     }

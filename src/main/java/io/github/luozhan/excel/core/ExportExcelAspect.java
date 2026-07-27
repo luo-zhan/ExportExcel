@@ -1,5 +1,6 @@
 package io.github.luozhan.excel.core;
 
+import io.github.luozhan.excel.converter.CsvConverterAdapter;
 import io.github.luozhan.excel.cursor.*;
 import io.github.luozhan.excel.paramhandle.req.PageParamHandler;
 import io.github.luozhan.excel.paramhandle.req.PageParamProxy;
@@ -112,6 +113,7 @@ public class ExportExcelAspect {
         Class<?> voClass = getActualVoType(method);
         int batchSize = exportExcel.batchSize();
         long maxSize = exportExcel.limit();
+        ExportType exportType = exportExcel.type();
         CursorMetadata cursorMetadata = cursorMetadataResolver.resolve(voClass);
         boolean useCursor = cursorMetadata != null;
         if (useCursor && cursorInterceptorProvider.getIfAvailable() == null) {
@@ -121,24 +123,24 @@ public class ExportExcelAspect {
         }
         PageParamProxy<?> pageParamProxy = findPageableParam(point.getArgs());
         boolean isPageQuery = pageParamProxy != null;
-        log.info("进行导出，文件名：{}，是否分页查询：{}，是否使用游标分页：{}", fileName, isPageQuery, useCursor);
+        log.info("进行导出，文件名：{}，导出格式：{}，是否分页查询：{}，是否使用游标分页：{}", fileName, exportType, isPageQuery, useCursor);
         MethodParameter returnType = new MethodParameter(method, -1);
         // 设置响应头
-        setExcelResponse(response, fileName);
+        setDownloadResponse(response, fileName, exportType);
         response.flushBuffer(); // 先把 header 发出
         if (useCursor) {
             // 1、游标分页：将 pageSize 设为 -1，使 MyBatis-Plus 分页拦截器跳过
             if (isPageQuery) {
                 pageParamProxy.setPageParam(1, -1);
             }
-            cursorBatchWrite(point, batchSize, maxSize, voClass, cursorMetadata, sheetName, request, response, returnType);
+            cursorBatchWrite(point, batchSize, maxSize, voClass, cursorMetadata, sheetName, exportType, request, response, returnType);
         } else if (isPageQuery) {
             // 2、传统分页
-            batchWrite(point, pageParamProxy, batchSize, maxSize, voClass, sheetName, request, response, returnType);
+            batchWrite(point, pageParamProxy, batchSize, maxSize, voClass, sheetName, exportType, request, response, returnType);
         } else {
             // 3、一次性全量导出
             log.debug("进行一次性全量导出");
-            fullWrite(point, voClass, maxSize, sheetName, request, response, returnType);
+            fullWrite(point, voClass, maxSize, sheetName, exportType, request, response, returnType);
         }
         return null;
 
@@ -153,10 +155,11 @@ public class ExportExcelAspect {
                                   Class<?> voClass,
                                   CursorMetadata metadata,
                                   String sheetName,
+                                  ExportType exportType,
                                   HttpServletRequest request,
                                   HttpServletResponse response,
                                   MethodParameter returnType) throws Throwable {
-        try (ExcelWriter excelWriter = newExcelWriter(voClass, response)) {
+        try (ExcelWriter excelWriter = newExcelWriter(voClass, response, exportType)) {
             WriteSheet writeSheet = FesodSheet.writerSheet(sheetName).build();
             CursorContext.activate(metadata.dbColumns(), metadata.voFieldNames(), batchSize,
                     voClass, metadata.entityClass());
@@ -175,6 +178,7 @@ public class ExportExcelAspect {
                     totalCount += data.size();
                     checkMaxSize(totalCount, maxSize);
                     excelWriter.write(data, writeSheet);
+                    flushIfStreaming(response, exportType);
                     if (data.size() < batchSize) {
                         break;
                     }
@@ -226,10 +230,11 @@ public class ExportExcelAspect {
                             int batchSize, long maxSize,
                             Class<?> voClass,
                             String sheetName,
+                            ExportType exportType,
                             HttpServletRequest request,
                             HttpServletResponse response,
                             MethodParameter returnType) throws Throwable {
-        try (ExcelWriter excelWriter = newExcelWriter(voClass, response)) {
+        try (ExcelWriter excelWriter = newExcelWriter(voClass, response, exportType)) {
             WriteSheet writeSheet = FesodSheet.writerSheet(sheetName).build();
             int pageNum = 1;
             long totalCount = 0;
@@ -243,6 +248,7 @@ public class ExportExcelAspect {
                     totalCount += data.size();
                     checkMaxSize(totalCount, maxSize);
                     excelWriter.write(data, writeSheet);
+                    flushIfStreaming(response, exportType);
                     if (data.size() < batchSize) {
                         break;
                     }
@@ -261,18 +267,14 @@ public class ExportExcelAspect {
                            Class<?> voClass,
                            long maxSize,
                            String sheetName,
+                           ExportType exportType,
                            HttpServletRequest request,
                            HttpServletResponse response,
                            MethodParameter returnType) throws Throwable {
         List<?> data = fetchBatch(point, returnType, request, response);
-        log.info("全量查询数据一次性写入excel，数据量：{}条", data.size());
+        log.info("全量查询数据一次性写入{}，数据量：{}条", exportType, data.size());
         checkMaxSize(data.size(), maxSize);
-        ExcelWriterBuilder excelWriterBuilder = FesodSheet.write(response.getOutputStream(), voClass);
-        // 注入自定义单元格写处理器
-        cellWriteHandlers.orderedStream().forEach(excelWriterBuilder::registerWriteHandler);
-        // 注入自定义数据转换器
-        converterProvider.stream().forEach(excelWriterBuilder::registerConverter);
-        excelWriterBuilder.sheet(sheetName).doWrite(data);
+        newWriterBuilder(voClass, response, exportType).sheet(sheetName).doWrite(data);
     }
 
     /**
@@ -290,13 +292,42 @@ public class ExportExcelAspect {
     /**
      * 构造一个支持自适应列宽 + 用户自定义转换器的 ExcelWriter。
      */
-    private ExcelWriter newExcelWriter(Class<?> voClass, HttpServletResponse response) throws IOException {
+    private ExcelWriter newExcelWriter(Class<?> voClass, HttpServletResponse response, ExportType exportType) throws IOException {
+        return newWriterBuilder(voClass, response, exportType).build();
+    }
+
+    /**
+     * 构造导出 Writer 的 Builder：注入自定义处理器/转换器，并按导出格式配置。
+     * <p>
+     * CSV 格式下 Fesod 每积累 100 行即写出到响应流，实现边查边写的真流式传输；
+     * 附带 UTF-8 BOM，保证 Excel 直接打开中文不乱码。
+     */
+    private ExcelWriterBuilder newWriterBuilder(Class<?> voClass, HttpServletResponse response, ExportType exportType) throws IOException {
         ExcelWriterBuilder builder = FesodSheet.write(response.getOutputStream(), voClass);
+        if (exportType == ExportType.CSV) {
+            builder.excelType(exportType.getExcelType()).charset(StandardCharsets.UTF_8).withBom(true);
+        }
         // 注入自定义单元格写处理器
         cellWriteHandlers.orderedStream().forEach(builder::registerWriteHandler);
-        // 注入自定义数据转换器
-        converterProvider.orderedStream().forEach(builder::registerConverter);
-        return builder.build();
+        // 注入自定义数据转换器；CSV 下 Fesod 强制以 (JavaType, STRING) 为 key 查找转换器，
+        // 需通过适配器重写注册 key，否则自定义转换器（如 Boolean->是/否）会被内置 String 转换器取代
+        if (exportType == ExportType.CSV) {
+            converterProvider.orderedStream().forEach(converter -> builder.registerConverter(new CsvConverterAdapter<>(converter)));
+        } else {
+            converterProvider.orderedStream().forEach(builder::registerConverter);
+        }
+        return builder;
+    }
+
+    /**
+     * CSV 流式导出时每批写完后把已缓冲字节推送给客户端，保持连接活跃，避免网关空闲超时(504)。
+     * <p>
+     * xlsx 为 zip 格式，字节只在 writer 关闭时写出，中途 flush 无意义，故仅 CSV 生效。
+     */
+    private static void flushIfStreaming(HttpServletResponse response, ExportType exportType) throws IOException {
+        if (exportType == ExportType.CSV) {
+            response.flushBuffer();
+        }
     }
 
     /**
@@ -335,10 +366,10 @@ public class ExportExcelAspect {
         return voClass;
     }
 
-    private static void setExcelResponse(HttpServletResponse response, String fileName) {
-        response.setContentType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    private static void setDownloadResponse(HttpServletResponse response, String fileName, ExportType exportType) {
+        response.setContentType(exportType.getContentType());
         response.setCharacterEncoding(CharEncoding.UTF_8);
-        response.setHeader("Content-disposition", "attachment;filename=" + fileName + ".xlsx");
+        response.setHeader("Content-disposition", "attachment;filename=" + fileName + exportType.getSuffix());
     }
 
     private void checkMaxSize(long currentSize, long maxSize) {

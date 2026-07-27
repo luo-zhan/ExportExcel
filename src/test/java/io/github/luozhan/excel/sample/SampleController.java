@@ -1,6 +1,7 @@
 package io.github.luozhan.excel.sample;
 
 import io.github.luozhan.excel.core.ExportExcel;
+import io.github.luozhan.excel.core.ExportType;
 import io.github.luozhan.excel.integration.DemoMapper;
 import io.github.luozhan.excel.integration.SimpleDemoVO;
 import io.github.luozhan.excel.sample.model.TestPage;
@@ -23,6 +24,7 @@ import java.util.List;
  * <ul>
  *   <li>{@code GET /list}　全量列表导出（{@link List} 返回值）。</li>
  *   <li>{@code GET /page}　分页导出（{@link Page} 返回值，启用 {@code batchSize} 分批拉取）。</li>
+ *   <li>{@code GET /list-csv}　CSV 格式导出（边查边写流式传输，适合超大数据量）。</li>
  * </ul>
  *
  * @author luozhan
@@ -55,5 +57,15 @@ public class SampleController {
         long size = pageRequest.getSize();
         List<SimpleDemoVO> records = demoMapper.selectPage(offset, size);
         return new PageImpl<>(records);
+    }
+
+    /**
+     * 场景三：CSV 格式导出，边查边写真正流式传输。
+     * <p>适合超大数据量：避免 xlsx 全部查完才响应导致的网关超时(504)，且无 Excel 行数上限。
+     */
+    @GetMapping("/list-csv")
+    @ExportExcel(fileName = "测试CSV导出", type = ExportType.CSV)
+    public List<SimpleDemoVO> listCsv() {
+        return demoMapper.selectAll();
     }
 }

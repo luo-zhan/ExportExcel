@@ -18,6 +18,7 @@
 - **注解驱动**：Controller 方法标注 `@ExportExcel` 即可启用导出
 - **零侵入**：前端在原有 URL 后追加 `/export`，无需新增接口
 - **分批流式导出**：自动识别分页参数，分批查询并流式写入 Excel，内存占用低
+- **CSV 流式导出**：`type = CSV` 即可切换为 CSV 格式，边查边写真正流式传输，避免大数据量导出时网关超时(504)
 - **自适应列宽**：根据表头和单元格内容自动调整列宽
 - **多框架支持**：返回类型支持 `List`、MyBatis-Plus `IPage`、Spring Data `Page`；入参分页支持 MyBatis-Plus `IPage` 及自定义分页
   DTO
@@ -115,14 +116,35 @@ GET /page/export?fileName=员工数据报表
 
 `@ExportExcel` 支持以下参数：
 
-| 参数          | 说明                                     | 默认值        |
-|-------------|----------------------------------------|------------|
-| `fileName`  | 导出文件名，会被 URL 参数 `fileName` 覆盖          | `"导出数据"`   |
-| `sheetName` | Sheet 名称                               | `"sheet1"` |
-| `limit`     | 导出数据量上限，超过时抛异常终止（分批导出会在 Sheet 内写入终止提示） | `10000`    |
-| `batchSize` | 分批查询时每批数量，仅在方法有分页参数或启用游标分页时生效          | `1000`     |
+| 参数          | 说明                                           | 默认值        |
+|-------------|----------------------------------------------|------------|
+| `fileName`  | 导出文件名，会被 URL 参数 `fileName` 覆盖                | `"导出数据"`   |
+| `sheetName` | Sheet 名称                                     | `"sheet1"` |
+| `limit`     | 导出数据量上限，超过时抛异常终止（分批导出会在 Sheet 内写入终止提示）       | `10000`    |
+| `batchSize` | 分批查询时每批数量，仅在方法有分页参数或启用游标分页时生效                | `1000`     |
+| `type`      | 导出文件格式，`EXCEL`(xlsx) 或 `CSV`（详见下文「CSV 流式导出」） | `EXCEL`    |
 
 > 数据量较大时建议启用下面的「游标分页」，避免深分页问题。
+
+## CSV 流式导出（推荐超大数据量场景）
+
+xlsx 是 zip 压缩格式，只有在全部数据写完时才向响应流输出字节，导出耗时较长时网关可能因空闲超时报 504。
+配置 `type = ExportType.CSV` 后组件会边查边写、每批写完立即推送字节到客户端，连接持续有数据流动，彻底规避网关超时：
+
+```java
+
+@GetMapping("/page")
+@ExportExcel(type = ExportType.CSV, limit = 1000000)
+public IPage<DemoVO> page(IPage<DemoVO> pageRequest, QueryDTO query) {
+  return demoService.list(pageRequest, query);
+}
+```
+
+说明：
+
+- 导出文件为 `.csv`，自动附带 UTF-8 BOM，Excel 双击打开中文不乱码
+- 列名配置（`@ExcelProperty` / Swagger 注解）、自定义数据转换器、游标分页均与 Excel 导出完全通用
+- CSV 无 Excel 的 104 万行上限，可配合调大 `limit` 导出百万级数据（建议同时启用游标分页）
 
 ## 游标分页导出（推荐大数据量场景）
 
