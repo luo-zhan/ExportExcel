@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="1200" height="360" viewBox="0 0 1200 360"
+     role="img" aria-labelledby="wtitle wdesc"
+     font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif">
+    <title id="wtitle">导出链路</title>
+    <desc id="wdesc">零侵入导出链路：请求追加 /export，ExportHandlerMapping 重写路径，ExportExcelAspect 分批查询，Fesod 流式写入
+        xlsx；游标分页模式下由 MyBatis 拦截器改写 SQL。
+    </desc>
+
+    <defs>
+        <linearGradient id="wbg" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#0c1512"/>
+            <stop offset="1" stop-color="#0a0f14"/>
+        </linearGradient>
+        <linearGradient id="wline" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0" stop-color="#6DB33F"/>
+            <stop offset="1" stop-color="#217346"/>
+        </linearGradient>
+        <marker id="arrow" markerWidth="10" markerHeight="10" refX="7" refY="5" orient="auto">
+            <path d="M0 1 L8 5 L0 9" fill="none" stroke="#6DB33F" stroke-width="1.8" stroke-linecap="round"
+                  stroke-linejoin="round"/>
+        </marker>
+    </defs>
+
+    <rect width="1200" height="360" rx="26" fill="url(#wbg)"/>
+    <rect x="0" y="0" width="6" height="360" fill="url(#wline)" rx="3"/>
+
+    <g transform="translate(56 44)">
+        <rect x="0" y="-16" width="10" height="10" rx="2" fill="#6DB33F"/>
+        <text x="22" y="-6" font-size="15" letter-spacing="2.5"
+              font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#7fb98a">导出链路 · ZERO-INTRUSION
+            PIPELINE
+        </text>
+    </g>
+
+    <!-- ==== flow cards ==== -->
+    <g font-family="-apple-system, 'PingFang SC', sans-serif">
+        <!-- card 1 -->
+        <g transform="translate(56 96)">
+            <rect x="0" y="0" width="252" height="118" rx="14" fill="#0e1a14" stroke="#223a2c" stroke-width="1.5"/>
+            <text x="20" y="34" font-size="13" font-family="ui-monospace, monospace" fill="#5f7a6a">01 · 前端</text>
+            <text x="20" y="64" font-size="18" font-weight="700" fill="#eef4f0">原 URL 追加 /export</text>
+            <text x="20" y="94" font-size="13.5" font-family="ui-monospace, monospace" fill="#9ae6a8">GET /page/export
+            </text>
+        </g>
+        <!-- card 2 -->
+        <g transform="translate(342 96)">
+            <rect x="0" y="0" width="252" height="118" rx="14" fill="#0e1a14" stroke="#223a2c" stroke-width="1.5"/>
+            <text x="20" y="34" font-size="13" font-family="ui-monospace, monospace" fill="#5f7a6a">02 ·
+                HandlerMapping
+            </text>
+            <text x="20" y="64" font-size="18" font-weight="700" fill="#eef4f0">拦截 /export 请求</text>
+            <text x="20" y="93" font-size="14" fill="#b7c4bc">重写为原始接口路径</text>
+        </g>
+        <!-- card 3 -->
+        <g transform="translate(628 96)">
+            <rect x="0" y="0" width="252" height="118" rx="14" fill="#0e1a14" stroke="#2c6b45" stroke-width="1.5"/>
+            <text x="20" y="34" font-size="13" font-family="ui-monospace, monospace" fill="#5f7a6a">03 · AOP 切面</text>
+            <text x="20" y="64" font-size="18" font-weight="700" fill="#eef4f0">按返回类型分批查询</text>
+            <text x="20" y="93" font-size="14" fill="#b7c4bc">List / IPage / Page 自动提取</text>
+        </g>
+        <!-- card 4 -->
+        <g transform="translate(914 96)">
+            <rect x="0" y="0" width="230" height="118" rx="14" fill="#12251a" stroke="#3a8a58" stroke-width="1.5"/>
+            <text x="20" y="34" font-size="13" font-family="ui-monospace, monospace" fill="#7fb98a">04 · Apache Fesod
+            </text>
+            <text x="20" y="64" font-size="18" font-weight="700" fill="#eef4f0">流式写入并下载</text>
+            <g transform="translate(20 80)">
+                <rect x="0" y="0" width="54" height="24" rx="6" fill="#1d6f42"/>
+                <text x="27" y="16" text-anchor="middle" font-size="12.5" font-weight="700"
+                      font-family="ui-monospace, monospace" fill="#ffffff">.xlsx
+                </text>
+            </g>
+        </g>
+
+        <!-- connectors between cards -->
+        <g>
+            <path d="M308 155 L342 155" fill="none" stroke="url(#wline)" stroke-width="2.5" marker-end="url(#arrow)"/>
+            <path d="M594 155 L628 155" fill="none" stroke="url(#wline)" stroke-width="2.5" marker-end="url(#arrow)"/>
+            <path d="M880 155 L914 155" fill="none" stroke="url(#wline)" stroke-width="2.5" marker-end="url(#arrow)"/>
+        </g>
+    </g>
+
+    <!-- ==== cursor branch under card 3 ==== -->
+    <g font-family="-apple-system, 'PingFang SC', sans-serif">
+        <path d="M754 214 L754 258 L742 258" fill="none" stroke="#3a8a58" stroke-width="2.2" stroke-dasharray="5 4"
+              stroke-linecap="round" marker-end="url(#arrow)"/>
+        <g transform="translate(342 246)">
+            <rect x="0" y="0" width="400" height="66" rx="12" fill="#0b130f" stroke="#223a2c" stroke-width="1.3"/>
+            <text x="20" y="28" font-size="13.5" font-weight="700" fill="#9ae6a8">游标分页（可选）</text>
+            <text x="20" y="50" font-size="13" fill="#93a49a">ThreadLocal + MyBatis 拦截器自动改写 SQL，规避深分页</text>
+        </g>
+    </g>
+
+    <!-- footer note -->
+    <g transform="translate(770 270)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">
+        <rect x="0" y="0" width="374" height="42" rx="10" fill="#101d16" stroke="#223a2c" stroke-width="1"/>
+        <circle cx="24" cy="21" r="5" fill="#6DB33F"/>
+        <text x="40" y="26" font-size="13.5" fill="#b7c4bc">普通 API 调用零影响 · 无需新增接口</text>
+    </g>
+</svg>

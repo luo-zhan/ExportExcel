@@ -1,0 +1,144 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="1200" height="420" viewBox="0 0 1200 420"
+     role="img" aria-labelledby="title desc"
+     font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif">
+    <title id="title">Export Excel</title>
+    <desc id="desc">基于 Apache Fesod 的 Spring Boot Excel 导出组件：现有查询接口加 @ExportExcel 注解，前端 URL 追加
+        /export 即可零侵入导出。
+    </desc>
+
+    <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#0c1512"/>
+            <stop offset="0.55" stop-color="#0d1117"/>
+            <stop offset="1" stop-color="#0a0f14"/>
+        </linearGradient>
+        <linearGradient id="excelGreen" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#2a8a54"/>
+            <stop offset="1" stop-color="#1d6f42"/>
+        </linearGradient>
+        <linearGradient id="accentLine" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0" stop-color="#6DB33F"/>
+            <stop offset="1" stop-color="#217346"/>
+        </linearGradient>
+        <pattern id="grid" width="34" height="34" patternUnits="userSpaceOnUse">
+            <path d="M34 0H0V34" fill="none" stroke="#1c2b24" stroke-width="1"/>
+        </pattern>
+    </defs>
+
+    <rect width="1200" height="420" rx="26" fill="url(#bg)"/>
+    <rect width="1200" height="420" rx="26" fill="url(#grid)" opacity="0.5"/>
+    <rect x="0" y="0" width="6" height="420" fill="url(#accentLine)" rx="3"/>
+
+    <!-- ===== Left: identity ===== -->
+    <g transform="translate(64 0)">
+        <g transform="translate(0 84)">
+            <rect x="0" y="-16" width="10" height="10" rx="2" fill="#6DB33F"/>
+            <text x="22" y="-6" font-size="15" letter-spacing="2.5"
+                  font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+                  fill="#7fb98a">SPRING BOOT · APACHE FESOD · 零侵入导出
+            </text>
+        </g>
+
+        <text x="0" y="176" font-size="84" font-weight="800" fill="#f4f8f5" letter-spacing="-1">Export Excel</text>
+
+        <text x="2" y="230" font-size="21" fill="#c6d0cb">在现有查询接口上加一个 <tspan
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#9ae6a8">@ExportExcel
+        </tspan> 注解，
+        </text>
+        <text x="2" y="262" font-size="21" fill="#c6d0cb">前端在 URL 后追加 <tspan
+                font-family="ui-monospace, SFMono-Regular, Menlo, monospace" fill="#9ae6a8">/export
+        </tspan> 后缀即可触发导出
+        </text>
+
+        <!-- metadata chips -->
+        <g transform="translate(0 318)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14">
+            <g>
+                <rect x="0" y="0" width="96" height="30" rx="15" fill="#132019" stroke="#264534" stroke-width="1"/>
+                <text x="48" y="20" text-anchor="middle" fill="#9fb3a8">JDK 1.8+</text>
+            </g>
+            <g transform="translate(108 0)">
+                <rect x="0" y="0" width="150" height="30" rx="15" fill="none" stroke="#264534" stroke-width="1"/>
+                <text x="75" y="20" text-anchor="middle" fill="#9fb3a8">Spring Boot 2.7.x</text>
+            </g>
+            <g transform="translate(270 0)">
+                <rect x="0" y="0" width="176" height="30" rx="15" fill="none" stroke="#264534" stroke-width="1"/>
+                <text x="88" y="20" text-anchor="middle" fill="#9fb3a8">Apache License 2.0</text>
+            </g>
+        </g>
+    </g>
+
+    <!-- ===== Right: annotation -> /export -> spreadsheet ===== -->
+    <g transform="translate(700 46)">
+        <!-- code card -->
+        <rect x="0" y="0" width="330" height="116" rx="12" fill="#0a1310" stroke="#213027" stroke-width="1.5"/>
+        <circle cx="20" cy="20" r="4.5" fill="#e06c5a"/>
+        <circle cx="38" cy="20" r="4.5" fill="#e0b24a"/>
+        <circle cx="56" cy="20" r="4.5" fill="#5ab06e"/>
+        <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14">
+            <rect x="16" y="36" width="116" height="22" rx="5" fill="#173a26"/>
+            <text x="22" y="52" fill="#7be88f" font-weight="700">@ExportExcel</text>
+            <text x="22" y="78" fill="#6f8478">@GetMapping(<tspan fill="#9ae6a8">"/page"</tspan>)
+            </text>
+            <text x="22" y="104" fill="#c6d0cb">IPage&lt;DemoVO&gt; <tspan fill="#7fb0e8">page</tspan>()
+            </text>
+        </g>
+
+        <!-- connector: URL rewrite -->
+        <path d="M165 116 L165 134 L206 134" fill="none" stroke="url(#accentLine)" stroke-width="2.5"
+              stroke-linecap="round"/>
+        <g transform="translate(120 122)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5">
+            <rect x="0" y="0" width="210" height="25" rx="12.5" fill="#132019" stroke="#2c6b45" stroke-width="1"/>
+            <text x="12" y="17" fill="#8ea89a">GET /page</text>
+            <text x="92" y="17" fill="#6DB33F">→</text>
+            <text x="112" y="17" fill="#9ae6a8">/page/export</text>
+        </g>
+        <path d="M225 147 L225 164 L200 164 L200 182" fill="none" stroke="url(#accentLine)" stroke-width="2.5"
+              stroke-linecap="round" opacity="0.85"/>
+
+        <!-- spreadsheet card -->
+        <g transform="translate(0 180)">
+            <rect x="0" y="0" width="400" height="150" rx="12" fill="#f4f7f5"/>
+            <rect x="0" y="0" width="400" height="34" rx="12" fill="url(#excelGreen)"/>
+            <rect x="0" y="18" width="400" height="16" fill="#1d6f42"/>
+            <g font-family="-apple-system, 'PingFang SC', sans-serif" font-size="14" font-weight="700" fill="#ffffff">
+                <text x="24" y="22" text-anchor="middle">A</text>
+                <text x="145" y="22" text-anchor="middle">员工姓名</text>
+                <text x="265" y="22" text-anchor="middle">年龄</text>
+                <text x="352" y="22" text-anchor="middle">部门</text>
+            </g>
+            <!-- grid rows -->
+            <g stroke="#dbe4de" stroke-width="1">
+                <line x1="0" y1="63" x2="400" y2="63"/>
+                <line x1="0" y1="92" x2="400" y2="92"/>
+                <line x1="0" y1="121" x2="400" y2="121"/>
+                <line x1="48" y1="34" x2="48" y2="150"/>
+                <line x1="225" y1="34" x2="225" y2="150"/>
+                <line x1="305" y1="34" x2="305" y2="150"/>
+            </g>
+            <g font-family="-apple-system, 'PingFang SC', sans-serif" font-size="13.5" fill="#334039">
+                <text x="24" y="54" text-anchor="middle" fill="#8a978f">1</text>
+                <text x="68" y="54">张伟</text>
+                <text x="265" y="54" text-anchor="middle">28</text>
+                <text x="352" y="54" text-anchor="middle">研发</text>
+                <text x="24" y="83" text-anchor="middle" fill="#8a978f">2</text>
+                <text x="68" y="83">李娜</text>
+                <text x="265" y="83" text-anchor="middle">31</text>
+                <text x="352" y="83" text-anchor="middle">产品</text>
+                <text x="24" y="112" text-anchor="middle" fill="#8a978f">3</text>
+                <text x="68" y="112">王强</text>
+                <text x="265" y="112" text-anchor="middle">26</text>
+                <text x="352" y="112" text-anchor="middle">运营</text>
+                <text x="24" y="141" text-anchor="middle" fill="#8a978f">4</text>
+                <text x="68" y="141" fill="#8a978f">…</text>
+            </g>
+            <!-- xlsx tag -->
+            <g transform="translate(322 -18)">
+                <rect x="0" y="0" width="62" height="26" rx="6" fill="#1d6f42"/>
+                <text x="31" y="17" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12.5"
+                      font-weight="700" fill="#ffffff">.xlsx
+                </text>
+            </g>
+        </g>
+    </g>
+</svg>
