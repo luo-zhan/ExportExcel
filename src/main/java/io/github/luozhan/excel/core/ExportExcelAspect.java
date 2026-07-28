@@ -125,25 +125,50 @@ public class ExportExcelAspect {
         boolean isPageQuery = pageParamProxy != null;
         log.info("进行导出，文件名：{}，导出格式：{}，是否分页查询：{}，是否使用游标分页：{}", fileName, exportType, isPageQuery, useCursor);
         MethodParameter returnType = new MethodParameter(method, -1);
-        // 设置响应头
-        setDownloadResponse(response, fileName, exportType);
-        response.flushBuffer(); // 先把 header 发出
+        if (isPageQuery) {
+            // 导出前预检总条数，超限直接抛异常，不生成文件
+            precheckLimit(point, pageParamProxy, maxSize, returnType, request, response);
+        }
         if (useCursor) {
             // 1、游标分页：将 pageSize 设为 -1，使 MyBatis-Plus 分页拦截器跳过
             if (isPageQuery) {
                 pageParamProxy.setPageParam(1, -1);
             }
+            setDownloadResponse(response, fileName, exportType);
+            response.flushBuffer(); // 先把 header 发出
             cursorBatchWrite(point, batchSize, maxSize, voClass, cursorMetadata, sheetName, exportType, request, response, returnType);
         } else if (isPageQuery) {
             // 2、传统分页
+            setDownloadResponse(response, fileName, exportType);
+            response.flushBuffer(); // 先把 header 发出
             batchWrite(point, pageParamProxy, batchSize, maxSize, voClass, sheetName, exportType, request, response, returnType);
         } else {
             // 3、一次性全量导出
             log.debug("进行一次性全量导出");
-            fullWrite(point, voClass, maxSize, sheetName, exportType, request, response, returnType);
+            fullWrite(point, voClass, maxSize, fileName, sheetName, exportType, request, response, returnType);
         }
         return null;
 
+    }
+
+    /**
+     * 导出前预检数据量：查询第 maxSize+1 条记录是否存在（LIMIT maxSize, 1），
+     * 存在则说明总条数超限，在写出任何响应内容前直接抛异常，避免生成文件。
+     */
+    private void precheckLimit(ProceedingJoinPoint point,
+                               PageParamProxy<?> pageParamProxy,
+                               long maxSize,
+                               MethodParameter returnType,
+                               HttpServletRequest request,
+                               HttpServletResponse response) throws Throwable {
+        if (maxSize <= 0 || maxSize >= Integer.MAX_VALUE) {
+            return;
+        }
+        pageParamProxy.setPageParam((int) maxSize + 1, 1);
+        List<?> data = fetchBatch(point, returnType, request, response);
+        if (!data.isEmpty()) {
+            throw new IllegalArgumentException("导出数据量超过限制，最大允许" + maxSize + "条，请缩小查询范围后重试");
+        }
     }
 
     /**
@@ -266,6 +291,7 @@ public class ExportExcelAspect {
     private void fullWrite(ProceedingJoinPoint point,
                            Class<?> voClass,
                            long maxSize,
+                           String fileName,
                            String sheetName,
                            ExportType exportType,
                            HttpServletRequest request,
@@ -273,7 +299,9 @@ public class ExportExcelAspect {
                            MethodParameter returnType) throws Throwable {
         List<?> data = fetchBatch(point, returnType, request, response);
         log.info("全量查询数据一次性写入{}，数据量：{}条", exportType, data.size());
+        // 先校验条数再设置响应头，超限直接抛异常，不生成文件
         checkMaxSize(data.size(), maxSize);
+        setDownloadResponse(response, fileName, exportType);
         newWriterBuilder(voClass, response, exportType).sheet(sheetName).doWrite(data);
     }
 
