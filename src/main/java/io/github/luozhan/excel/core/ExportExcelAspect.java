@@ -134,9 +134,7 @@ public class ExportExcelAspect {
             if (isPageQuery) {
                 pageParamProxy.setPageParam(1, -1);
             }
-            setDownloadResponse(response, fileName, exportType);
-            response.flushBuffer(); // 先把 header 发出
-            cursorBatchWrite(point, batchSize, maxSize, voClass, cursorMetadata, sheetName, exportType, request, response, returnType);
+            cursorBatchWrite(point, batchSize, maxSize, voClass, cursorMetadata, fileName, sheetName, exportType, request, response, returnType);
         } else if (isPageQuery) {
             // 2、传统分页
             setDownloadResponse(response, fileName, exportType);
@@ -179,51 +177,64 @@ public class ExportExcelAspect {
     /**
      * 游标分页：通过 ThreadLocal 把游标状态传给 MyBatis 拦截器，对用户业务代码完全无感知。
      * 多字段复合游标时由 {@link CursorMetadata#extractLastIds(Object)} 按顺序提取各列的 lastId。
+     * <p>
+     * 首批查询发生在写出响应头之前：无数据时直接抛异常，不生成文件。
      */
     private void cursorBatchWrite(ProceedingJoinPoint point,
                                   int batchSize, long maxSize,
                                   Class<?> voClass,
                                   CursorMetadata metadata,
+                                  String fileName,
                                   String sheetName,
                                   ExportType exportType,
                                   HttpServletRequest request,
                                   HttpServletResponse response,
                                   MethodParameter returnType) throws Throwable {
-        try (ExcelWriter excelWriter = newExcelWriter(voClass, response, exportType)) {
-            WriteSheet writeSheet = FesodSheet.writerSheet(sheetName).build();
-            CursorContext.activate(metadata.dbColumns(), metadata.voFieldNames(), batchSize,
-                    voClass, metadata.entityClass());
-            long totalCount = 0;
-            try {
-                while (true) {
-                    CursorState state = CursorContext.get();
-                    // 每批查询前重置改写标记，查询后据此校验游标分页真实生效
-                    state.setSqlRewritten(false);
-                    List<?> data = fetchBatch(point, returnType, request, response);
-                    if (data.isEmpty()) {
-                        break;
-                    }
-                    // 防护：目标 SQL 未被改写（无 LIMIT 全量查询）时立即终止，避免同一条全量 SQL 被无限循环执行
-                    verifyCursorRewriteEffective(state);
-                    totalCount += data.size();
-                    checkMaxSize(totalCount, maxSize);
-                    excelWriter.write(data, writeSheet);
-                    flushIfStreaming(response, exportType);
-                    if (data.size() < batchSize) {
-                        break;
-                    }
-                    Object[] lastIds = metadata.extractLastIdsFromBatch(data, state.getStartIndex());
-                    CursorContext.updateLastIds(lastIds);
-                    if (log.isDebugEnabled()) {
-                        log.debug("游标分页导出进度：已写入{}条，当前lastIds={}", totalCount, Arrays.toString(CursorContext.get().getLastIds()));
-                    }
-                }
-                log.info("游标分页导出完成，总数据量：{}条", totalCount);
-            } catch (Exception e) {
-                writeAbortedTip(excelWriter, writeSheet, e);
-            } finally {
-                CursorContext.clear();
+        CursorContext.activate(metadata.dbColumns(), metadata.voFieldNames(), batchSize,
+                voClass, metadata.entityClass());
+        try {
+            // 首批查询提前到响应头写出之前，无数据时直接抛异常，不生成文件
+            CursorState state = CursorContext.get();
+            state.setSqlRewritten(false);
+            List<?> data = fetchBatch(point, returnType, request, response);
+            if (data.isEmpty()) {
+                throw new IllegalArgumentException("未查询到任何数据，请调整查询条件后重试");
             }
+            setDownloadResponse(response, fileName, exportType);
+            response.flushBuffer(); // 先把 header 发出
+            try (ExcelWriter excelWriter = newExcelWriter(voClass, response, exportType)) {
+                WriteSheet writeSheet = FesodSheet.writerSheet(sheetName).build();
+                long totalCount = 0;
+                try {
+                    while (true) {
+                        // 防护：目标 SQL 未被改写（无 LIMIT 全量查询）时立即终止，避免同一条全量 SQL 被无限循环执行
+                        verifyCursorRewriteEffective(state);
+                        totalCount += data.size();
+                        checkMaxSize(totalCount, maxSize);
+                        excelWriter.write(data, writeSheet);
+                        flushIfStreaming(response, exportType);
+                        if (data.size() < batchSize) {
+                            break;
+                        }
+                        Object[] lastIds = metadata.extractLastIdsFromBatch(data, state.getStartIndex());
+                        CursorContext.updateLastIds(lastIds);
+                        if (log.isDebugEnabled()) {
+                            log.debug("游标分页导出进度：已写入{}条，当前lastIds={}", totalCount, Arrays.toString(CursorContext.get().getLastIds()));
+                        }
+                        // 每批查询前重置改写标记，查询后据此校验游标分页真实生效
+                        state.setSqlRewritten(false);
+                        data = fetchBatch(point, returnType, request, response);
+                        if (data.isEmpty()) {
+                            break;
+                        }
+                    }
+                    log.info("游标分页导出完成，总数据量：{}条", totalCount);
+                } catch (Exception e) {
+                    writeAbortedTip(excelWriter, writeSheet, e);
+                }
+            }
+        } finally {
+            CursorContext.clear();
         }
     }
 
