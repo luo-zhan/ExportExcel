@@ -126,8 +126,8 @@ public class ExportExcelAspect {
         log.info("进行导出，文件名：{}，导出格式：{}，是否分页查询：{}，是否使用游标分页：{}", fileName, exportType, isPageQuery, useCursor);
         MethodParameter returnType = new MethodParameter(method, -1);
         if (isPageQuery) {
-            // 导出前预检总条数，超限直接抛异常，不生成文件
-            precheckLimit(point, pageParamProxy, maxSize, returnType, request, response);
+            // 导出前预检：无数据或总条数超限时直接抛异常，不生成文件
+            precheckData(point, pageParamProxy, maxSize, returnType, request, response);
         }
         if (useCursor) {
             // 1、游标分页：将 pageSize 设为 -1，使 MyBatis-Plus 分页拦截器跳过
@@ -152,15 +152,20 @@ public class ExportExcelAspect {
     }
 
     /**
-     * 导出前预检数据量：查询第 maxSize+1 条记录是否存在（LIMIT maxSize, 1），
-     * 存在则说明总条数超限，在写出任何响应内容前直接抛异常，避免生成文件。
+     * 导出前预检（两次均为 LIMIT 1 的轻量查询，发生在写出任何响应内容之前，超限/无数据时不生成文件）：
+     * <p>1、查询第 1 条记录，不存在则说明无数据可导出，直接抛异常；
+     * <p>2、查询第 maxSize+1 条记录（LIMIT maxSize, 1），存在则说明总条数超限，直接抛异常。
      */
-    private void precheckLimit(ProceedingJoinPoint point,
-                               PageParamProxy<?> pageParamProxy,
-                               long maxSize,
-                               MethodParameter returnType,
-                               HttpServletRequest request,
-                               HttpServletResponse response) throws Throwable {
+    private void precheckData(ProceedingJoinPoint point,
+                              PageParamProxy<?> pageParamProxy,
+                              long maxSize,
+                              MethodParameter returnType,
+                              HttpServletRequest request,
+                              HttpServletResponse response) throws Throwable {
+        pageParamProxy.setPageParam(1, 1);
+        if (fetchBatch(point, returnType, request, response).isEmpty()) {
+            throw new IllegalArgumentException("未查询到任何数据，请调整查询条件后重试");
+        }
         if (maxSize <= 0 || maxSize >= Integer.MAX_VALUE) {
             return;
         }
@@ -299,7 +304,10 @@ public class ExportExcelAspect {
                            MethodParameter returnType) throws Throwable {
         List<?> data = fetchBatch(point, returnType, request, response);
         log.info("全量查询数据一次性写入{}，数据量：{}条", exportType, data.size());
-        // 先校验条数再设置响应头，超限直接抛异常，不生成文件
+        // 先校验再设置响应头，无数据或超限直接抛异常，不生成文件
+        if (data.isEmpty()) {
+            throw new IllegalArgumentException("未查询到任何数据，请调整查询条件后重试");
+        }
         checkMaxSize(data.size(), maxSize);
         setDownloadResponse(response, fileName, exportType);
         newWriterBuilder(voClass, response, exportType).sheet(sheetName).doWrite(data);

@@ -121,12 +121,16 @@ class ExportExcelIntegrationTest {
     }
 
     @Test
-    @DisplayName("数据为空时仍应输出合法的 Excel 响应")
-    void shouldExportEmptyList() throws Exception {
-        mockMvc.perform(get("/empty-list/export"))
-                .andExpect(status().isOk())
-                .andExpect(header().string("Content-Type",
-                        containsString("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")));
+    @DisplayName("数据为空时应抛 IllegalArgumentException 且不生成文件")
+    void shouldThrowWhenExportEmptyList() throws Exception {
+        Exception thrown = assertThrows(Exception.class, () ->
+                mockMvc.perform(get("/empty-list/export"))
+        );
+        Throwable cause = thrown.getCause();
+        assertInstanceOf(IllegalArgumentException.class, cause,
+                "根因应为 IllegalArgumentException");
+        assertTrue(cause.getMessage().contains("未查询到任何数据"),
+                "异常信息应包含「未查询到任何数据」，实际：" + cause.getMessage());
     }
 
     @Test
