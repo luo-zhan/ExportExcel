@@ -40,7 +40,7 @@
 <dependency>
     <groupId>io.github.luo-zhan</groupId>
     <artifactId>export-excel</artifactId>
-    <version>1.3.0</version>
+  <version>1.4.1</version>
 </dependency>
 ```
 
