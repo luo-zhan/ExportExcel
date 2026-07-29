@@ -6,7 +6,7 @@
 
     <groupId>io.github.luo-zhan</groupId>
     <artifactId>export-excel</artifactId>
-    <version>1.4.0</version>
+    <version>1.4.1</version>
 
     <name>ExportExcel</name>
     <description>Excel export component based on Apache Fesod</description>
@@ -139,6 +139,20 @@
         </dependency>
     </dependencies>
 
+    <!-- 部署到公司私服 Nexus（id 需与 settings.xml 中的 server id 一致，用于取账号密码） -->
+    <distributionManagement>
+        <repository>
+            <id>lshm</id>
+            <name>Nexus Release Repository</name>
+            <url>https://nexus-sys.noprod.hnlshm.com/repository/maven-releases/</url>
+        </repository>
+        <snapshotRepository>
+            <id>lshm</id>
+            <name>Nexus Snapshot Repository</name>
+            <url>https://nexus-sys.noprod.hnlshm.com/repository/maven-snapshots/</url>
+        </snapshotRepository>
+    </distributionManagement>
+
     <build>
 
         <plugins>
@@ -223,38 +237,6 @@
                 </configuration>
             </plugin>
 
-            <!-- GPG 签名 -->
-            <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-gpg-plugin</artifactId>
-                <version>3.1.0</version>
-                <executions>
-                    <execution>
-                        <phase>verify</phase>
-                        <goals>
-                            <goal>sign</goal>
-                        </goals>
-                    </execution>
-                </executions>
-                <configuration>
-                    <gpgArguments>
-                        <arg>--pinentry-mode</arg>
-                        <arg>loopback</arg>
-                    </gpgArguments>
-                </configuration>
-            </plugin>
-            <!-- 新版中央仓库发布插件（核心） -->
-            <plugin>
-                <groupId>org.sonatype.central</groupId>
-                <artifactId>central-publishing-maven-plugin</artifactId>
-                <version>0.10.0</version>
-                <extensions>true</extensions>
-                <configuration>
-                    <!-- 和setting中配置的Server一致   -->
-                    <publishingServerId>central</publishingServerId>
-                    <autoPublish>true</autoPublish>
-                </configuration>
-            </plugin>
         </plugins>
     </build>
 </project>
