@@ -1,5 +1,6 @@
 package io.github.luozhan.excel.cursor;
 
+import lombok.AccessLevel;
 import lombok.Getter;
 import lombok.RequiredArgsConstructor;
 import lombok.Setter;
@@ -10,7 +11,7 @@ import java.util.Set;
 /**
  * 游标分页状态（{@link CursorContext} ThreadLocal 载荷）。
  * <p>
- * 支持多字段复合游标：{@link #getDbColumns()} 长度&gt;1 时启用元组比较。
+ * 多字段复合游标始终使用 {@link #getDbColumns()} 声明的完整键。
  *
  * @author luozhan
  * @since 2026-06-08
@@ -20,7 +21,7 @@ import java.util.Set;
 public class CursorState {
 
     /**
-     * 数据库列名数组（用于SQL改造），可包含表别名前缀；长度&gt;1 时启用元组比较
+     * 用于 SQL 改写的完整游标列，可带表别名前缀，按声明顺序排列。
      */
     private final String[] dbColumns;
     /**
@@ -32,7 +33,7 @@ public class CursorState {
      */
     private final int batchSize;
     /**
-     * 上次分页的结束位置ID数组，长度&gt;1 时启用元组比较
+     * 上次分页结束位置的完整键，保留各列的 null 值。
      */
     private final Object[] lastIds;
     /**
@@ -44,11 +45,15 @@ public class CursorState {
      */
     private final Class<?> entityClass;
     /**
-     * ORDER BY 字段在 dbColumns 中的起始索引，默认 0。
-     * 拦截器首次执行时根据原始 SQL 的 ORDER BY 解析后设置。
+     * 只检查目标 SQL，不改写或标记 sqlRewritten，供正常分页/count 探针使用。
      */
     @Setter
-    private int startIndex = 0;
+    private boolean validationOnly;
+
+    /** 是否已显式更新游标位置，避免全 null 的键被误认为首次查询。 */
+    @Getter(AccessLevel.PACKAGE)
+    @Setter(AccessLevel.PACKAGE)
+    private boolean lastIdsSet;
     /**
      * 所有参与游标的字段的统一方向，true=DESC，false=ASC（默认）。
      */

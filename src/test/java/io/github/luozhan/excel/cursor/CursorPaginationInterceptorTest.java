@@ -1,403 +1,493 @@
 package io.github.luozhan.excel.cursor;
 
-import org.junit.jupiter.api.DisplayName;
-import org.junit.jupiter.api.Nested;
+import org.apache.ibatis.executor.Executor;
+import org.apache.ibatis.mapping.BoundSql;
+import org.apache.ibatis.mapping.MappedStatement;
+import org.apache.ibatis.mapping.ParameterMap;
+import org.apache.ibatis.mapping.ParameterMapping;
+import org.apache.ibatis.mapping.ResultMap;
+import org.apache.ibatis.mapping.SqlCommandType;
+import org.apache.ibatis.mapping.SqlSource;
+import org.apache.ibatis.plugin.Invocation;
+import org.apache.ibatis.scripting.defaults.DefaultParameterHandler;
+import org.apache.ibatis.scripting.xmltags.XMLLanguageDriver;
+import org.apache.ibatis.session.Configuration;
+import org.apache.ibatis.session.ResultHandler;
+import org.apache.ibatis.session.RowBounds;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.lang.reflect.Method;
 import java.math.BigDecimal;
+import java.sql.PreparedStatement;
+import java.sql.Timestamp;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
 
-/**
- * {@link CursorPaginationInterceptor} 的 SQL 改造逻辑单元测试。
- * <p>
- * 验证各种 SQL 场景下游标条件注入是否正确，以 {@link Nested} 按场景分组。
- */
 class CursorPaginationInterceptorTest {
 
     private final CursorPaginationInterceptor interceptor = new CursorPaginationInterceptor();
+    private final Configuration configuration = new Configuration();
+    private final Executor executor = mock(Executor.class);
 
-    private String rewrite(String sql, String dbColumn, Object lastId, int batchSize) {
-        return interceptor.rebuildSqlWithMeta(sql, new String[]{dbColumn}, new Object[]{lastId}, batchSize).sql;
+    @AfterEach
+    void clearCursorContext() {
+        CursorContext.clear();
     }
 
-    private String rewrite(String sql, String[] dbColumns, Object[] lastIds, int batchSize) {
-        return interceptor.rebuildSqlWithMeta(sql, dbColumns, lastIds, batchSize).sql;
+    @ParameterizedTest
+    @ValueSource(strings = {"", " LIMIT 10", " LIMIT 10 OFFSET 20", " LIMIT 20, 10"})
+    void shouldUseActualLimitAndDefaultToAscendingOnFirstBatch(String originalSuffix) throws Throwable {
+        activate(7, "id");
+
+        BoundSql actual = intercept("SELECT * FROM demo" + originalSuffix);
+
+        assertEquals("SELECT * FROM demo ORDER BY id ASC LIMIT 7", actual.getSql());
+        assertTrue(actual.getParameterMappings().isEmpty());
+        assertTrue(CursorContext.get().isSqlRewritten());
+        assertFalse(CursorContext.get().isDesc());
     }
 
-    @Nested
-    @DisplayName("简单查询")
-    class SimpleQuery {
+    @ParameterizedTest
+    @CsvSource(value = {
+            "select * from demo where status = 1 order by id limit 10|SELECT * FROM demo WHERE status = 1 AND id > ? ORDER BY id ASC LIMIT 7",
+            "Select * From demo Where status = 1 Order By id Limit 10|SELECT * FROM demo WHERE status = 1 AND id > ? ORDER BY id ASC LIMIT 7",
+            "SELECT * FROM demo WHERE age > 18 AND name LIKE '%test%'|SELECT * FROM demo WHERE age > 18 AND name LIKE '%test%' AND id > ? ORDER BY id ASC LIMIT 7",
+            "SELECT * FROM demo WHERE x = 1 OR x = 2|SELECT * FROM demo WHERE (x = 1 OR x = 2) AND id > ? ORDER BY id ASC LIMIT 7"
+    }, delimiter = '|')
+    void shouldAppendScalarCursorToExistingWhere(String sql, String expected) throws Throwable {
+        activate(7, "id");
+        CursorContext.updateLastIds(new Object[]{0L});
 
-        @Test
-        @DisplayName("无WHERE无ORDER BY无LIMIT")
-        void shouldAddWhereAndOrderByAndLimit() {
-            String sql = "SELECT * FROM user";
-            String result = rewrite(sql, "id", 0, 1000);
-            assertEquals("SELECT * FROM user WHERE id > 0 ORDER BY id ASC LIMIT 1000", result);
-        }
+        BoundSql actual = intercept(sql);
 
-        @Test
-        @DisplayName("有LIMIT无WHERE")
-        void shouldStripLimitAndAddCursorCondition() {
-            String sql = "SELECT * FROM user LIMIT 10";
-            String result = rewrite(sql, "id", 100, 500);
-            assertEquals("SELECT * FROM user WHERE id > 100 ORDER BY id ASC LIMIT 500", result);
-        }
-
-        @Test
-        @DisplayName("有LIMIT和OFFSET")
-        void shouldStripLimitOffset() {
-            String sql = "SELECT * FROM user LIMIT 10 OFFSET 20";
-            String result = rewrite(sql, "id", 200, 1000);
-            assertEquals("SELECT * FROM user WHERE id > 200 ORDER BY id ASC LIMIT 1000", result);
-        }
-
-        @Test
-        @DisplayName("MySQL风格LIMIT x,y")
-        void shouldStripMySqlStyleLimit() {
-            String sql = "SELECT * FROM user LIMIT 20, 10";
-            String result = rewrite(sql, "id", 300, 1000);
-            assertEquals("SELECT * FROM user WHERE id > 300 ORDER BY id ASC LIMIT 1000", result);
-        }
+        assertEquals(expected, actual.getSql());
+        assertEquals(Collections.singletonList(0L), boundValues(actual));
     }
 
-    @Nested
-    @DisplayName("有WHERE条件")
-    class WithWhereClause {
+    @Test
+    void shouldAppendCursorToJoinWithoutWhere() throws Throwable {
+        activate(9, "t.id");
+        CursorContext.updateLastIds(new Object[]{5L});
 
-        @Test
-        @DisplayName("已有WHERE条件追加AND")
-        void shouldAppendAndCondition() {
-            String sql = "SELECT * FROM user WHERE status = 1";
-            String result = rewrite(sql, "id", 500, 1000);
-            assertEquals("SELECT * FROM user WHERE status = 1 AND id > 500 ORDER BY id ASC LIMIT 1000", result);
-        }
+        BoundSql actual = intercept("SELECT t.*, d.name FROM demo t LEFT JOIN dept d ON t.dept_id = d.id");
 
-        @Test
-        @DisplayName("WHERE + ORDER BY + LIMIT全部替换")
-        void shouldReplaceOrderByAndLimit() {
-            String sql = "SELECT * FROM user WHERE status = 1 ORDER BY create_time DESC LIMIT 10 OFFSET 0";
-            String result = rewrite(sql, "idName", 1000, 500);
-            assertEquals("SELECT * FROM user WHERE status = 1 AND id_name > 1000 ORDER BY id_name ASC LIMIT 500", result);
-        }
-
-        @Test
-        @DisplayName("复杂WHERE条件")
-        void shouldHandleComplexWhereCondition() {
-            String sql = "SELECT * FROM user WHERE status = 1 AND age > 18 AND name LIKE '%test%' ORDER BY id LIMIT 20";
-            String result = rewrite(sql, "id", 99, 1000);
-            assertEquals("SELECT * FROM user WHERE status = 1 AND age > 18 AND name LIKE '%test%' AND id > 99 ORDER BY id ASC LIMIT 1000", result);
-        }
+        assertEquals("SELECT t.*, d.name FROM demo t LEFT JOIN dept d ON t.dept_id = d.id WHERE t.id > ? ORDER BY t.id ASC LIMIT 9",
+                actual.getSql());
+        assertEquals(Collections.singletonList(5L), boundValues(actual));
     }
 
-    @Nested
-    @DisplayName("多表JOIN查询")
-    class JoinQuery {
+    @ParameterizedTest
+    @CsvSource({"ASC, false", "DESC, true"})
+    void shouldMatchQuotedTableAliasesAndColumnNames(String direction, boolean descending) throws Throwable {
+        activate(3, "t.mainId", "t.`secondary_id`");
 
-        @Test
-        @DisplayName("JOIN查询使用表别名前缀")
-        void shouldSupportTableAlias() {
-            String sql = "SELECT t.*, d.name FROM user t JOIN dept d ON t.dept_id = d.id WHERE t.status = 1 ORDER BY t.create_time LIMIT 10";
-            String result = rewrite(sql, "t.id", 500, 1000);
-            assertEquals("SELECT t.*, d.name FROM user t JOIN dept d ON t.dept_id = d.id WHERE t.status = 1 AND t.id > 500 ORDER BY t.id ASC LIMIT 1000", result);
-        }
+        BoundSql actual = intercept("SELECT t.* FROM demo AS t ORDER BY `t`.`main_id` " + direction
+                + ", `t`.`secondary_id` " + direction);
 
-        @Test
-        @DisplayName("JOIN无WHERE条件")
-        void shouldAddWhereInJoinQuery() {
-            String sql = "SELECT t.* FROM user t LEFT JOIN dept d ON t.dept_id = d.id";
-            String result = rewrite(sql, "t.id", 0, 2000);
-            assertEquals("SELECT t.* FROM user t LEFT JOIN dept d ON t.dept_id = d.id WHERE t.id > 0 ORDER BY t.id ASC LIMIT 2000", result);
-        }
+        assertEquals("SELECT t.* FROM demo AS t ORDER BY `t`.`main_id` " + direction
+                + ", `t`.`secondary_id` " + direction + " LIMIT 3", actual.getSql());
+        assertEquals(descending, CursorContext.get().isDesc());
     }
 
-    @Nested
-    @DisplayName("子查询场景")
-    class SubQuery {
+    @Test
+    void shouldResolveProjectionAliasForWhereButKeepOriginalOrderExpression() throws Throwable {
+        activate(11, "id");
+        CursorContext.updateLastIds(new Object[]{99});
 
-        @Test
-        @DisplayName("不影响子查询中的WHERE")
-        void shouldNotAffectSubQueryWhere() {
-            String sql = "SELECT * FROM (SELECT * FROM user WHERE id > 0) t LIMIT 10";
-            String result = rewrite(sql, "t.id", 100, 1000);
-            assertEquals("SELECT * FROM (SELECT * FROM user WHERE id > 0) t WHERE t.id > 100 ORDER BY t.id ASC LIMIT 1000", result);
-        }
+        BoundSql actual = intercept("SELECT id AS key_alias, other AS id FROM demo ORDER BY key_alias");
 
-        @Test
-        @DisplayName("不影响子查询中的ORDER BY")
-        void shouldNotAffectSubQueryOrderBy() {
-            String sql = "SELECT * FROM (SELECT * FROM user ORDER BY create_time) t WHERE t.status = 1 ORDER BY t.id LIMIT 10";
-            String result = rewrite(sql, "t.id", 200, 500);
-            assertEquals("SELECT * FROM (SELECT * FROM user ORDER BY create_time) t WHERE t.status = 1 AND t.id > 200 ORDER BY t.id ASC LIMIT 500", result);
-        }
+        assertEquals("SELECT id AS key_alias, other AS id FROM demo WHERE id > ? ORDER BY key_alias ASC LIMIT 11",
+                actual.getSql());
+        assertEquals(Collections.singletonList(99), boundValues(actual));
     }
 
-    @Nested
-    @DisplayName("GROUP BY / HAVING 场景")
-    class GroupByQuery {
+    @Test
+    void shouldUseOrderQualifierInCursorPredicateWhenNotDeclared() throws Throwable {
+        activate(3, "id");
+        CursorContext.updateLastIds(new Object[]{5});
 
-        @Test
-        @DisplayName("WHERE在GROUP BY之前插入游标条件")
-        void shouldInsertBeforeGroupBy() {
-            String sql = "SELECT dept, COUNT(*) as cnt FROM user WHERE status = 1 GROUP BY dept";
-            String result = rewrite(sql, "id", 100, 1000);
-            assertEquals("SELECT dept, COUNT(*) AS cnt FROM user WHERE status = 1 AND id > 100 GROUP BY dept ORDER BY id ASC LIMIT 1000", result);
-        }
+        BoundSql actual = intercept("SELECT t.* FROM demo t JOIN dept d ON d.id = t.dept_id ORDER BY t.id");
 
-        @Test
-        @DisplayName("无WHERE时在GROUP BY之前插入")
-        void shouldAddWhereBeforeGroupBy() {
-            String sql = "SELECT dept, COUNT(*) FROM user GROUP BY dept HAVING COUNT(*) > 5";
-            String result = rewrite(sql, "id", 0, 1000);
-            assertEquals("SELECT dept, COUNT(*) FROM user WHERE id > 0 GROUP BY dept HAVING COUNT(*) > 5 ORDER BY id ASC LIMIT 1000", result);
-        }
+        assertEquals("SELECT t.* FROM demo t JOIN dept d ON d.id = t.dept_id WHERE t.id > ? ORDER BY t.id ASC LIMIT 3",
+                actual.getSql());
     }
 
-    @Nested
-    @DisplayName("lastId边界值")
-    class LastIdBoundary {
+    @ParameterizedTest
+    @ValueSource(strings = {"main_id", "secondary_id", "secondary_id, main_id", "main_id, another_id",
+            "other_id, main_id, secondary_id", "main_id ASC, secondary_id DESC", "main_id DESC, secondary_id",
+            "main_id DESC NULLS FIRST, secondary_id DESC", "main_id, secondary_id NULLS LAST",
+            "ABS(main_id), secondary_id", "1, 2"})
+    void shouldFailBeforeExecutingIncompatibleOrdering(String order) throws Throwable {
+        activate(5, "main_id", "secondary_id");
 
-        @Test
-        @DisplayName("lastId为0（首次查询）")
-        void shouldWorkWithZeroLastId() {
-            String sql = "SELECT * FROM user WHERE status = 1";
-            String result = rewrite(sql, "id", 0, 1000);
-            assertEquals("SELECT * FROM user WHERE status = 1 AND id > 0 ORDER BY id ASC LIMIT 1000", result);
-        }
-
-        @Test
-        @DisplayName("lastId为非整数Number时保持精度")
-        void shouldPreserveNonIntegerNumber() {
-            String sql = "SELECT * FROM user";
-            String result = rewrite(sql, "id", new BigDecimal("123.45"), 500);
-            assertEquals("SELECT * FROM user WHERE id > 123.45 ORDER BY id ASC LIMIT 500", result);
-        }
-
-        @Test
-        @DisplayName("多字段lastId含非整数Number时保持精度")
-        void shouldPreserveNonIntegerNumberInTuple() {
-            String sql = "SELECT * FROM demo";
-            String result = rewrite(sql,
-                    new String[]{"score", "id"},
-                    new Object[]{new BigDecimal("98.50"), 42L},
-                    20);
-            assertEquals("SELECT * FROM demo WHERE (score, id) > (98.50, 42) ORDER BY score ASC, id ASC LIMIT 20", result);
-        }
+        assertRejected("SELECT * FROM demo ORDER BY " + order, "ORDER BY");
     }
 
-    @Nested
-    @DisplayName("大小写兼容")
-    class CaseInsensitive {
+    @Test
+    void shouldRejectOrderFromDifferentTableWithSameColumnName() throws Throwable {
+        activate(5, "a.id");
 
-        @Test
-        @DisplayName("小写关键字")
-        void shouldHandleLowerCase() {
-            String sql = "select * from user where status = 1 order by id limit 10";
-            String result = rewrite(sql, "id", 100, 1000);
-            assertEquals("SELECT * FROM user WHERE status = 1 AND id > 100 ORDER BY id ASC LIMIT 1000", result);
-        }
-
-        @Test
-        @DisplayName("混合大小写")
-        void shouldHandleMixedCase() {
-            String sql = "Select * From user Where status = 1 Order By id Limit 10";
-            String result = rewrite(sql, "id", 100, 1000);
-            assertEquals("SELECT * FROM user WHERE status = 1 AND id > 100 ORDER BY id ASC LIMIT 1000", result);
-        }
+        assertRejected("SELECT a.* FROM demo a JOIN demo b ON a.status = b.status ORDER BY b.id", "ORDER BY");
     }
 
-    @Nested
-    @DisplayName("被替换子句中的占位符计数")
-    class PlaceholderCount {
+    @Test
+    void shouldNotConfuseUnqualifiedProjectedOrderWithOtherTable() throws Throwable {
+        activate(5, "b.id");
 
-        @Test
-        @DisplayName("LIMIT 带占位符时计数为 1")
-        void shouldCountLimitPlaceholder() {
-            String sql = "SELECT * FROM user LIMIT ?";
-            CursorPaginationInterceptor.RewriteResult r =
-                    interceptor.rebuildSqlWithMeta(sql, new String[]{"id"}, new Object[]{0}, 1000);
-            assertEquals(1, r.removedPlaceholders);
-        }
-
-        @Test
-        @DisplayName("LIMIT + OFFSET 均带占位符时计数为 2")
-        void shouldCountLimitAndOffsetPlaceholders() {
-            String sql = "SELECT * FROM user LIMIT ? OFFSET ?";
-            CursorPaginationInterceptor.RewriteResult r =
-                    interceptor.rebuildSqlWithMeta(sql, new String[]{"id"}, new Object[]{0}, 1000);
-            assertEquals(2, r.removedPlaceholders);
-        }
-
-        @Test
-        @DisplayName("MySQL 风格 LIMIT ?, ? 计数为 2")
-        void shouldCountMySqlStyleLimitPlaceholders() {
-            String sql = "SELECT * FROM user LIMIT ?, ?";
-            CursorPaginationInterceptor.RewriteResult r =
-                    interceptor.rebuildSqlWithMeta(sql, new String[]{"id"}, new Object[]{0}, 1000);
-            assertEquals(2, r.removedPlaceholders);
-        }
-
-        @Test
-        @DisplayName("无 LIMIT/OFFSET 时计数为 0")
-        void shouldCountZeroWhenNoLimitOffset() {
-            String sql = "SELECT * FROM user WHERE status = 1";
-            CursorPaginationInterceptor.RewriteResult r =
-                    interceptor.rebuildSqlWithMeta(sql, new String[]{"id"}, new Object[]{0}, 1000);
-            assertEquals(0, r.removedPlaceholders);
-        }
-
-        @Test
-        @DisplayName("WHERE 子句中的占位符不被计入")
-        void shouldNotCountWherePlaceholders() {
-            String sql = "SELECT * FROM user WHERE status = ? AND age > ? LIMIT ?";
-            CursorPaginationInterceptor.RewriteResult r =
-                    interceptor.rebuildSqlWithMeta(sql, new String[]{"id"}, new Object[]{0}, 1000);
-            assertEquals(1, r.removedPlaceholders);
-        }
+        assertRejected("SELECT a.id FROM demo a JOIN demo b ON a.status = b.status ORDER BY id", "ORDER BY");
     }
 
-    @Nested
-    @DisplayName("多字段元组游标")
-    class MultiFieldCursor {
+    @Test
+    void shouldRejectProjectionWithSameNameButDifferentValue() throws Throwable {
+        activate(5, "id");
 
-        @Test
-        @DisplayName("两字段元组比较 + 按顺序多列排序")
-        void shouldGenerateTupleWhereAndMultiOrderBy() {
-            String sql = "SELECT * FROM demo";
-            String result = rewrite(sql,
-                    new String[]{"id", "name"},
-                    new Object[]{10L, "user_10"},
-                    20);
-            assertEquals("SELECT * FROM demo WHERE (id, name) > (10, 'user_10') ORDER BY id ASC, name ASC LIMIT 20", result);
-        }
-
-        @Test
-        @DisplayName("多字段 + 已有WHERE追加AND元组条件")
-        void shouldAppendTupleConditionWithExistingWhere() {
-            String sql = "SELECT * FROM demo WHERE status = 1";
-            String result = rewrite(sql,
-                    new String[]{"create_time", "id"},
-                    new Object[]{"2026-06-08 10:00:00", 42L},
-                    100);
-            assertEquals("SELECT * FROM demo WHERE status = 1 AND (create_time, id) > ('2026-06-08 10:00:00', 42) ORDER BY create_time ASC, id ASC LIMIT 100", result);
-        }
-
-        @Test
-        @DisplayName("多字段驼峰名自动转下划线")
-        void shouldNormalizeCamelCaseColumns() {
-            String sql = "SELECT * FROM demo";
-            String result = rewrite(sql,
-                    new String[]{"createTime", "idName"},
-                    new Object[]{"2026-06-08", 99L},
-                    50);
-            assertEquals("SELECT * FROM demo WHERE (create_time, id_name) > ('2026-06-08', 99) ORDER BY create_time ASC, id_name ASC LIMIT 50", result);
-        }
-
-        @Test
-        @DisplayName("多字段支持表别名前缀")
-        void shouldSupportTableAliasInMultiFields() {
-            String sql = "SELECT t.* FROM demo t WHERE t.status = 1";
-            String result = rewrite(sql,
-                    new String[]{"t.create_time", "t.id"},
-                    new Object[]{0L, 0L},
-                    10);
-            assertEquals("SELECT t.* FROM demo t WHERE t.status = 1 AND (t.create_time, t.id) > (0, 0) ORDER BY t.create_time ASC, t.id ASC LIMIT 10", result);
-        }
-
-        @Test
-        @DisplayName("字符串包含单引号需转义")
-        void shouldEscapeSingleQuoteInLiteral() {
-            String sql = "SELECT * FROM demo";
-            String result = rewrite(sql,
-                    new String[]{"id", "name"},
-                    new Object[]{1L, "O'Brien"},
-                    10);
-            assertEquals("SELECT * FROM demo WHERE (id, name) > (1, 'O''Brien') ORDER BY id ASC, name ASC LIMIT 10", result);
-        }
-
-        @Test
-        @DisplayName("单字段数组与原始单字段输出一致（向后兼容）")
-        void shouldFallbackToScalarComparisonForSingleField() {
-            String sql = "SELECT * FROM user WHERE status = 1";
-            String result = rewrite(sql,
-                    new String[]{"id"}, new Object[]{500L}, 1000);
-            assertEquals("SELECT * FROM user WHERE status = 1 AND id > 500 ORDER BY id ASC LIMIT 1000", result);
-        }
+        assertRejected("SELECT id + 1 AS id FROM demo ORDER BY id", "ORDER BY");
     }
 
-    @Nested
-    @DisplayName("降序游标分页")
-    class DescCursor {
+    @ParameterizedTest
+    @CsvSource({"ASC, FIRST", "DESC, LAST"})
+    void shouldAllowCompatibleNullOrderingAndDropTiebreakers(String direction, String nullOrdering) throws Throwable {
+        activate(5, "main_id", "secondary_id");
+        String prefix = "SELECT * FROM demo ORDER BY main_id " + direction + ", secondary_id " + direction
+                + " NULLS " + nullOrdering;
 
-        @Test
-        @DisplayName("单字段降序：WHERE col < lastId ORDER BY col DESC")
-        void shouldGenerateDescCursorCondition() {
-            String sql = "SELECT * FROM user";
-            String result = interceptor.rebuildSqlWithMeta(sql,
-                    new String[]{"create_time"}, new Object[]{"2026-01-01"}, 1000, true, false).sql;
-            assertEquals("SELECT * FROM user WHERE create_time < '2026-01-01' ORDER BY create_time DESC LIMIT 1000", result);
-        }
+        BoundSql actual = intercept(prefix + ", CASE WHEN status = 1 THEN 0 ELSE 1 END, other_id DESC LIMIT 100");
 
-        @Test
-        @DisplayName("多字段降序：元组比较用 <，ORDER BY 全 DESC")
-        void shouldGenerateDescTupleCondition() {
-            String sql = "SELECT * FROM demo WHERE status = 1";
-            String result = interceptor.rebuildSqlWithMeta(sql,
-                    new String[]{"create_time", "id"},
-                    new Object[]{"2026-01-01", 42L}, 100, true, false).sql;
-            assertEquals("SELECT * FROM demo WHERE status = 1 AND (create_time, id) < ('2026-01-01', 42) ORDER BY create_time DESC, id DESC LIMIT 100", result);
-        }
-
-        @Test
-        @DisplayName("降序 + 已有 WHERE 追加 AND")
-        void shouldAppendAndConditionForDesc() {
-            String sql = "SELECT * FROM user WHERE status = 1 ORDER BY create_time DESC";
-            String result = interceptor.rebuildSqlWithMeta(sql,
-                    new String[]{"create_time"}, new Object[]{"2026-06-08"}, 500, true, false).sql;
-            assertEquals("SELECT * FROM user WHERE status = 1 AND create_time < '2026-06-08' ORDER BY create_time DESC LIMIT 500", result);
-        }
+        assertEquals(prefix + " LIMIT 5", actual.getSql());
     }
 
-    @Nested
-    @DisplayName("首次查询（lastIds 全为 null）")
-    class FirstQuery {
+    @Test
+    void shouldRejectAnIncompatibleDynamicOrderAfterTheFirstBatch() throws Throwable {
+        activate(5, "id");
+        intercept("SELECT * FROM demo ORDER BY id");
+        CursorContext.updateLastIds(new Object[]{3});
+        CursorContext.get().setSqlRewritten(false);
+        clearInvocations(executor);
 
-        @Test
-        @DisplayName("首次查询升序：不加 WHERE，只保留 ORDER BY ASC + LIMIT")
-        void shouldSkipWhereOnFirstQueryAsc() {
-            String sql = "SELECT * FROM user";
-            String result = interceptor.rebuildSqlWithMeta(sql,
-                    new String[]{"id"}, null, 1000, false, true).sql;
-            assertEquals("SELECT * FROM user ORDER BY id ASC LIMIT 1000", result);
-        }
-
-        @Test
-        @DisplayName("首次查询降序：不加 WHERE，只保留 ORDER BY DESC + LIMIT")
-        void shouldSkipWhereOnFirstQueryDesc() {
-            String sql = "SELECT * FROM user";
-            String result = interceptor.rebuildSqlWithMeta(sql,
-                    new String[]{"create_time"}, null, 1000, true, true).sql;
-            assertEquals("SELECT * FROM user ORDER BY create_time DESC LIMIT 1000", result);
-        }
-
-        @Test
-        @DisplayName("首次查询 + 已有 WHERE：不加游标条件，只替换 ORDER BY 和 LIMIT")
-        void shouldSkipCursorWhereWithExistingWhere() {
-            String sql = "SELECT * FROM user WHERE status = 1 LIMIT 10";
-            String result = interceptor.rebuildSqlWithMeta(sql,
-                    new String[]{"id"}, null, 1000, false, true).sql;
-            assertEquals("SELECT * FROM user WHERE status = 1 ORDER BY id ASC LIMIT 1000", result);
-        }
-
-        @Test
-        @DisplayName("首次查询多字段：不加 WHERE，ORDER BY 全列 + LIMIT")
-        void shouldSkipWhereOnFirstQueryMultiField() {
-            String sql = "SELECT * FROM demo";
-            String result = interceptor.rebuildSqlWithMeta(sql,
-                    new String[]{"create_time", "id"}, null, 100, false, true).sql;
-            assertEquals("SELECT * FROM demo ORDER BY create_time ASC, id ASC LIMIT 100", result);
-        }
+        assertRejected("SELECT * FROM demo ORDER BY another_id", "ORDER BY");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"SELECT * FROM", "SELECT * FROM demo; SELECT * FROM demo",
+            "SELECT * FROM demo UNION ALL SELECT * FROM demo", "SELECT DISTINCT id FROM demo",
+            "SELECT id, COUNT(*) FROM demo GROUP BY id", "SELECT id FROM demo GROUP BY id HAVING SUM(id) > 1",
+            "SELECT COUNT(*) FROM demo", "SELECT COALESCE(SUM(id), 0) FROM demo", "SELECT AVG(id) FROM demo",
+            "SELECT GROUP_CONCAT(id) FROM demo", "SELECT COUNT(*) OVER () FROM demo",
+            "SELECT id FROM demo ORDER BY id, MAX(status)", "SELECT id FROM demo FETCH NEXT 2 ROWS ONLY",
+            "UPDATE demo SET id = 1", "SELECT * FROM demo WHERE id = 'unterminated"})
+    void shouldRejectUnsupportedTargetSqlBeforeExecution(String sql) throws Throwable {
+        activate(5, "id");
+
+        assertRejected(sql, "selectDemo");
+    }
+
+    @Test
+    void shouldLeaveValidationOnlyProbeUnchangedAndStillRejectInvalidSql() throws Throwable {
+        activate(5, "id");
+        CursorContext.get().setValidationOnly(true);
+        MappedStatement statement = statement("selectDemo", Object.class, "select * from demo order by id desc limit ?", "limit");
+        BoundSql original = statement.getBoundSql(null);
+
+        assertSame(original, intercept(statement, null));
+        assertTrue(CursorContext.get().isDesc());
+        assertFalse(CursorContext.get().isSqlRewritten());
+        clearInvocations(executor);
+        assertRejected("SELECT DISTINCT id FROM demo", "DISTINCT");
+        assertRejected("SELECT * FROM demo ORDER BY other_id", "ORDER BY");
+
+        CursorContext.get().setValidationOnly(false);
+        assertEquals("SELECT * FROM demo ORDER BY id DESC LIMIT 5", intercept(statement, null).getSql());
+        assertTrue(CursorContext.get().isSqlRewritten());
+    }
+
+    @Test
+    void shouldIgnoreNonTargetQueriesIncludingCountProbes() throws Throwable {
+        CursorContext.activate(new String[]{"id"}, new String[]{"id"}, 5, String.class, Object.class);
+        MappedStatement count = statement("countDemo", Long.class, "SELECT COUNT(*) FROM demo");
+        MappedStatement unrelated = statement("unrelatedDemo", Integer.class, "SELECT unsupported syntax");
+
+        assertEquals("SELECT COUNT(*) FROM demo", intercept(count, null).getSql());
+        assertEquals("SELECT unsupported syntax", intercept(unrelated, null).getSql());
+        verify(executor).query(same(count), isNull(), same(RowBounds.DEFAULT), isNull());
+        verify(executor).query(same(unrelated), isNull(), same(RowBounds.DEFAULT), isNull());
+        assertFalse(CursorContext.get().isSqlRewritten());
+        assertEquals(Arrays.asList(Long.class.getName(), Integer.class.getName()),
+                new ArrayList<>(CursorContext.get().getSkippedResultTypes()));
+        assertEquals("SELECT * FROM demo ORDER BY id ASC LIMIT 5", intercept("SELECT * FROM demo").getSql());
+    }
+
+    @Test
+    void shouldNotParseIfCursorIsInactive() throws Throwable {
+        MappedStatement statement = statement("unrelatedDemo", Object.class, "SELECT unsupported syntax");
+
+        assertEquals("SELECT unsupported syntax", intercept(statement, null).getSql());
+        verify(executor).query(same(statement), isNull(), same(RowBounds.DEFAULT), isNull());
+    }
+
+    @Test
+    void shouldPreserveInnerUnionsAndAggregates() throws Throwable {
+        activate(5, "t.id");
+        CursorContext.updateLastIds(new Object[]{100L});
+        String from = "SELECT t.id, (SELECT MAX(d.id) FROM demo d) AS max_id FROM "
+                + "(SELECT id FROM demo WHERE id > 0 UNION ALL SELECT id FROM archive) t";
+
+        assertEquals(from + " WHERE t.id > ? ORDER BY t.id ASC LIMIT 5", intercept(from + " LIMIT 10").getSql());
+    }
+
+    @Test
+    void shouldBindDateAndOtherKeyValuesWithoutEmbeddingThem() throws Throwable {
+        activate(21, "createTime", "score", "name");
+        Date createdAt = new Date(1_700_000_001_123L);
+        BigDecimal score = new BigDecimal("98.50");
+        String name = "O'Brien?";
+        CursorContext.updateLastIds(new Object[]{createdAt, score, name});
+        MappedStatement statement = statement("selectDemo", Object.class, "SELECT * FROM demo WHERE status = 1");
+
+        BoundSql actual = intercept(statement, null);
+
+        assertEquals("SELECT * FROM demo WHERE status = 1 AND (create_time, score, name) > (?, ?, ?) "
+                + "ORDER BY create_time ASC, score ASC, name ASC LIMIT 21", actual.getSql());
+        assertEquals(Arrays.asList(createdAt, score, name), boundValues(actual));
+        PreparedStatement ps = mock(PreparedStatement.class);
+        new DefaultParameterHandler(statement, null, actual).setParameters(ps);
+        verify(ps).setTimestamp(1, new Timestamp(createdAt.getTime()));
+        verify(ps).setBigDecimal(2, score);
+        verify(ps).setString(3, name);
+    }
+
+    @Test
+    void shouldUseScalarComparisonForOneDescendingKey() throws Throwable {
+        activate(5, "id");
+        CursorContext.updateLastIds(new Object[]{500L});
+
+        BoundSql actual = intercept("SELECT * FROM demo WHERE status = 1 ORDER BY id DESC");
+
+        assertEquals("SELECT * FROM demo WHERE status = 1 AND id < ? ORDER BY id DESC LIMIT 5", actual.getSql());
+        assertEquals(Collections.singletonList(500L), boundValues(actual));
+    }
+
+    @Test
+    void shouldIncludeSameGroupNullAndReuseMainBindingWhenDescending() throws Throwable {
+        activate(3, "main_id", "secondary_id");
+        CursorContext.updateLastIds(new Object[]{10L, 20L});
+
+        BoundSql actual = intercept("SELECT * FROM demo WHERE status = 1 OR status = 2 ORDER BY main_id DESC, secondary_id DESC");
+
+        assertEquals("SELECT * FROM demo WHERE (status = 1 OR status = 2) AND (main_id < ? OR "
+                + "(main_id = ? AND (secondary_id < ? OR secondary_id IS NULL))) ORDER BY main_id DESC, secondary_id DESC LIMIT 3",
+                actual.getSql());
+        assertEquals(Arrays.asList(10L, 10L, 20L), boundValues(actual));
+    }
+
+    @Test
+    void shouldContinueWithinGroupAfterNullWhenAscending() throws Throwable {
+        activate(3, "main_id", "secondary_id");
+        CursorContext.updateLastIds(new Object[]{10L, null});
+
+        BoundSql actual = intercept("SELECT * FROM demo WHERE status = 1 ORDER BY main_id ASC, secondary_id ASC");
+
+        assertEquals("SELECT * FROM demo WHERE status = 1 AND (main_id > ? OR (main_id = ? AND secondary_id IS NOT NULL)) "
+                + "ORDER BY main_id ASC, secondary_id ASC LIMIT 3", actual.getSql());
+        assertEquals(Arrays.asList(10L, 10L), boundValues(actual));
+    }
+
+    @Test
+    void shouldMoveToNextGroupAfterNullWhenDescending() throws Throwable {
+        activate(3, "main_id", "secondary_id");
+        CursorContext.updateLastIds(new Object[]{10L, 20L});
+        CursorContext.updateLastIds(new Object[]{10L, null});
+
+        BoundSql actual = intercept("SELECT * FROM demo ORDER BY main_id DESC, secondary_id DESC");
+
+        assertEquals("SELECT * FROM demo WHERE main_id < ? ORDER BY main_id DESC, secondary_id DESC LIMIT 3", actual.getSql());
+        assertEquals(Collections.singletonList(10L), boundValues(actual));
+    }
+
+    @Test
+    void shouldNotTreatAnAllNullKeyAsTheFirstBatch() throws Throwable {
+        activate(5, "id");
+        CursorContext.updateLastIds(new Object[]{null});
+
+        assertRejected("SELECT * FROM demo", "游标字段 id 不允许为 null");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"LIMIT ?", "LIMIT ? OFFSET ?", "LIMIT ?, ?", "LIMIT (? + ?)"})
+    void shouldRemoveLimitAndOffsetBindings(String limiting) throws Throwable {
+        activate(7, "id");
+        CursorContext.updateLastIds(new Object[]{500});
+        String[] properties = limiting.indexOf('?') == limiting.lastIndexOf('?')
+                ? new String[]{"status", "limiting"} : new String[]{"status", "limiting", "other"};
+        MappedStatement statement = statement("selectDemo", Object.class,
+                "SELECT * FROM demo WHERE status = ? ORDER BY id " + limiting, properties);
+        ParameterMapping status = statement.getBoundSql(null).getParameterMappings().get(0);
+
+        BoundSql actual = intercept(statement, null);
+
+        assertEquals("SELECT * FROM demo WHERE status = ? AND id > ? ORDER BY id ASC LIMIT 7", actual.getSql());
+        assertEquals(2, actual.getParameterMappings().size());
+        assertSame(status, actual.getParameterMappings().get(0));
+        assertEquals(500, actual.getAdditionalParameter(actual.getParameterMappings().get(1).getProperty()));
+    }
+
+    @Test
+    void shouldRestoreRetainedDynamicMappingsAndDropAllNestedParametersFromReplacedClauses() throws Throwable {
+        activate(9, "t.id");
+        CursorContext.updateLastIds(new Object[]{42L});
+        Map<String, Object> input = new HashMap<>();
+        input.put("ids", Arrays.asList(1, 2));
+        input.put("limit", 40);
+        String xml = "<script>"
+                + "<bind name=\"__exportExcelCursor\" value=\"7\"/>"
+                + "<bind name=\"unusedDynamic\" value=\"11\"/>"
+                + "SELECT /* comment ? */ t.id, '?' AS q, 'a''b?999' AS esc, #{__exportExcelCursor} AS c "
+                + "FROM (SELECT id, status FROM demo WHERE status = #{__exportExcelCursor} "
+                + "ORDER BY COALESCE(id, #{limit}) LIMIT #{limit} OFFSET #{limit}) t "
+                + "WHERE t.id IN <foreach collection=\"ids\" item=\"item\" open=\"(\" separator=\",\" close=\")\">#{item}</foreach> "
+                + "OR t.status = #{__exportExcelCursor} ORDER BY t.id, "
+                + "CASE WHEN t.status = #{limit} THEN (SELECT MAX(id) FROM demo WHERE id = #{limit}) ELSE #{limit} END "
+                + "LIMIT (#{limit} + #{limit}) OFFSET (#{limit} + #{limit})</script>";
+        SqlSource source = new XMLLanguageDriver().createSqlSource(configuration, xml, Map.class);
+        MappedStatement statement = statement("selectDemo", Object.class, source);
+
+        BoundSql actual = intercept(statement, input);
+
+        assertEquals("SELECT t.id, '?' AS q, 'a''b?999' AS esc, ? AS c FROM "
+                + "(SELECT id, status FROM demo WHERE status = ? ORDER BY COALESCE(id, ?) LIMIT ? OFFSET ?) t "
+                + "WHERE (t.id IN (?, ?) OR t.status = ?) AND t.id > ? ORDER BY t.id ASC LIMIT 9", actual.getSql());
+        assertEquals(Arrays.asList(7, 7, 40, 40, 40, 1, 2, 7, 42L), boundValues(actual));
+        assertSame(input, actual.getParameterObject());
+        assertEquals(11, actual.getAdditionalParameter("unusedDynamic"));
+        assertEquals(7, actual.getAdditionalParameter("__exportExcelCursor"));
+    }
+
+    @Test
+    void shouldPreservePlaceholdersInRetainedCteAndSubqueriesInTextualOrder() throws Throwable {
+        activate(5, "id");
+        CursorContext.updateLastIds(new Object[]{50});
+        MappedStatement statement = statement("selectDemo", Object.class, "WITH raw AS (SELECT id FROM demo WHERE id > ?) "
+                + "SELECT id, (SELECT COUNT(*) FROM demo WHERE id = ?) AS c FROM raw WHERE id IN "
+                + "(SELECT id FROM archive WHERE id > ? ORDER BY id LIMIT ? OFFSET ?) ORDER BY id, ? LIMIT ?",
+                "cte", "projection", "subquery", "innerLimit", "innerOffset", "discardOrder", "discardLimit");
+        List<ParameterMapping> originalMappings = statement.getBoundSql(null).getParameterMappings();
+
+        BoundSql actual = intercept(statement, null);
+
+        assertEquals(6, actual.getParameterMappings().size());
+        for (int i = 0; i < 5; i++) {
+            assertSame(originalMappings.get(i), actual.getParameterMappings().get(i));
+        }
+        assertEquals(50, actual.getAdditionalParameter(actual.getParameterMappings().get(5).getProperty()));
+        assertTrue(actual.getSql().endsWith("WHERE id IN (SELECT id FROM archive WHERE id > ? ORDER BY id LIMIT ? OFFSET ?) "
+                + "AND id > ? ORDER BY id ASC LIMIT 5"));
+    }
+
+    @Test
+    void shouldNotReintroduceDiscardedLegacyParameterMapBindings() throws Throwable {
+        activate(5, "id");
+        ParameterMapping limit = new ParameterMapping.Builder(configuration, "limit", int.class).build();
+        ParameterMap legacyMap = new ParameterMap.Builder(configuration, "legacyMap", Map.class,
+                Collections.singletonList(limit)).build();
+        ResultMap results = new ResultMap.Builder(configuration, "result", Object.class, Collections.emptyList()).build();
+        MappedStatement statement = new MappedStatement.Builder(configuration, "selectDemo",
+                parameter -> new BoundSql(configuration, "SELECT * FROM demo LIMIT ?", Collections.emptyList(), parameter),
+                SqlCommandType.SELECT).parameterMap(legacyMap).resultMaps(Collections.singletonList(results)).build();
+
+        BoundSql actual = intercept(statement, Collections.singletonMap("limit", 20));
+
+        assertEquals("SELECT * FROM demo ORDER BY id ASC LIMIT 5", actual.getSql());
+        assertTrue(actual.getParameterMappings().isEmpty());
+    }
+
+    @Test
+    void shouldKeepJdbcBindingOffsetsAcrossLexerBuffers() throws Throwable {
+        activate(5, "id");
+        String text = String.join("", Collections.nCopies(4500, "?字"));
+        String original = "SELECT '" + text + "' AS text,\n\t id FROM demo WHERE status = ? LIMIT ?";
+        MappedStatement statement = statement("selectDemo", Object.class, original, "status", "limit");
+
+        BoundSql actual = intercept(statement, null);
+
+        assertEquals("SELECT '" + text + "' AS text, id FROM demo WHERE status = ? ORDER BY id ASC LIMIT 5", actual.getSql());
+        assertEquals(Collections.singletonList("status"), actual.getParameterMappings().stream()
+                .map(ParameterMapping::getProperty).collect(Collectors.toList()));
+    }
+
+    @Test
+    void shouldRejectParameterMismatchesEvenForDiscardedClausesAndValidationOnly() throws Throwable {
+        activate(5, "id");
+        assertRejected("SELECT * FROM demo LIMIT ?", "ParameterMapping");
+        assertRejected("SELECT * FROM demo WHERE id = ?1", "ParameterMapping", "id");
+        assertRejected("SELECT * FROM demo ORDER BY id", "ParameterMapping", "extra");
+        CursorContext.get().setValidationOnly(true);
+        assertRejected("SELECT * FROM demo WHERE id = ?", "ParameterMapping");
+    }
+
+    private void activate(int limit, String... columns) {
+        CursorContext.activate(columns, columns, limit, Object.class, Void.class);
+    }
+
+    private void assertRejected(String sql, String message, String... properties) {
+        IllegalStateException ex = assertThrows(IllegalStateException.class,
+                () -> intercept(statement("selectDemo", Object.class, sql, properties), null));
+        assertTrue(ex.getMessage().contains(message), ex.getMessage());
+        assertFalse(CursorContext.get().isSqlRewritten());
+        verifyNoInteractions(executor);
+    }
+
+    private List<Object> boundValues(BoundSql sql) {
+        return sql.getParameterMappings().stream().map(mapping -> {
+            String property = mapping.getProperty();
+            if (sql.hasAdditionalParameter(property)) {
+                return sql.getAdditionalParameter(property);
+            }
+            assertNotNull(sql.getParameterObject(), property);
+            return configuration.newMetaObject(sql.getParameterObject()).getValue(property);
+        }).collect(Collectors.toList());
+    }
+
+    private MappedStatement statement(String id, Class<?> type, String sql, String... properties) {
+        List<ParameterMapping> mappings = Arrays.stream(properties)
+                .map(property -> new ParameterMapping.Builder(configuration, property, Object.class).build())
+                .collect(Collectors.toList());
+        BoundSql boundSql = new BoundSql(configuration, sql, mappings, null);
+        return statement(id, type, parameter -> boundSql);
+    }
+
+    private MappedStatement statement(String id, Class<?> type, SqlSource source) {
+        ResultMap resultMap = new ResultMap.Builder(configuration, id + "Result", type, Collections.emptyList()).build();
+        return new MappedStatement.Builder(configuration, id, source, SqlCommandType.SELECT)
+                .resultMaps(Collections.singletonList(resultMap)).build();
+    }
+
+    private BoundSql intercept(String sql) throws Throwable {
+        return intercept(statement("selectDemo", Object.class, sql), null);
+    }
+
+    private BoundSql intercept(MappedStatement statement, Object parameter) throws Throwable {
+        List<BoundSql> observed = new ArrayList<>();
+        doAnswer(invocation -> {
+            MappedStatement actual = invocation.getArgument(0);
+            observed.add(actual.getBoundSql(invocation.getArgument(1)));
+            return Collections.emptyList();
+        }).when(executor).query(any(MappedStatement.class), any(), eq(RowBounds.DEFAULT), isNull());
+        Method query = Executor.class.getMethod("query", MappedStatement.class, Object.class, RowBounds.class, ResultHandler.class);
+        interceptor.intercept(new Invocation(executor, query, new Object[]{statement, parameter, RowBounds.DEFAULT, null}));
+        assertEquals(1, observed.size());
+        return observed.get(0);
+    }
 }

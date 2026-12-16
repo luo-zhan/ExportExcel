@@ -5,10 +5,7 @@ import lombok.Getter;
 import org.apache.fesod.sheet.support.ExcelTypeEnum;
 
 /**
- * 导出文件格式
- * <p>
- * EXCEL(xlsx)为zip压缩格式，只有在全部数据写完时才向响应流输出字节，导出耗时较长时网关可能因空闲超时报504；
- * CSV为纯文本格式，边查边写真正流式传输（每积累100行即写出到响应流），适合超大数据量导出，且无Excel的104万行上限。
+ * 历史导出格式枚举，仅保留用于兼容旧版本配置，实际导出统一为 XLSX。
  *
  * @author luozhan
  * @since 2026-07-27
@@ -23,7 +20,7 @@ public enum ExportType {
     EXCEL(ExcelTypeEnum.XLSX, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ".xlsx"),
 
     /**
-     * CSV格式（.csv），边查边写流式输出，附带UTF-8 BOM保证Excel打开中文不乱码
+     * 历史 CSV 配置值，不再用于选择实际导出格式
      */
     CSV(ExcelTypeEnum.CSV, "text/csv", ".csv");
 

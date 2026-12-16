@@ -1,13 +1,34 @@
 package io.github.luozhan.excel.cursor;
 
+import net.sf.jsqlparser.JSQLParserException;
+import net.sf.jsqlparser.expression.AnalyticExpression;
+import net.sf.jsqlparser.expression.BinaryExpression;
 import net.sf.jsqlparser.expression.Expression;
+import net.sf.jsqlparser.expression.ExpressionVisitorAdapter;
+import net.sf.jsqlparser.expression.Function;
 import net.sf.jsqlparser.expression.JdbcParameter;
+import net.sf.jsqlparser.expression.JsonAggregateFunction;
 import net.sf.jsqlparser.expression.LongValue;
+import net.sf.jsqlparser.expression.MySQLGroupConcat;
+import net.sf.jsqlparser.expression.Parenthesis;
+import net.sf.jsqlparser.expression.RowConstructor;
 import net.sf.jsqlparser.expression.operators.conditional.AndExpression;
+import net.sf.jsqlparser.expression.operators.conditional.OrExpression;
+import net.sf.jsqlparser.expression.operators.conditional.XorExpression;
+import net.sf.jsqlparser.expression.operators.relational.EqualsTo;
+import net.sf.jsqlparser.expression.operators.relational.ExpressionList;
 import net.sf.jsqlparser.expression.operators.relational.GreaterThan;
+import net.sf.jsqlparser.expression.operators.relational.IsNullExpression;
 import net.sf.jsqlparser.expression.operators.relational.MinorThan;
+import net.sf.jsqlparser.parser.CCJSqlParserTokenManager;
 import net.sf.jsqlparser.parser.CCJSqlParserUtil;
+import net.sf.jsqlparser.parser.SimpleCharStream;
+import net.sf.jsqlparser.parser.StringProvider;
+import net.sf.jsqlparser.parser.Token;
+import net.sf.jsqlparser.parser.TokenMgrException;
+import net.sf.jsqlparser.parser.feature.FeatureConfiguration;
 import net.sf.jsqlparser.schema.Column;
+import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.Statement;
 import net.sf.jsqlparser.statement.select.*;
 import org.apache.ibatis.executor.Executor;
@@ -16,6 +37,7 @@ import org.apache.ibatis.plugin.Interceptor;
 import org.apache.ibatis.plugin.Intercepts;
 import org.apache.ibatis.plugin.Invocation;
 import org.apache.ibatis.plugin.Signature;
+import org.apache.ibatis.reflection.property.PropertyTokenizer;
 import org.apache.ibatis.session.ResultHandler;
 import org.apache.ibatis.session.RowBounds;
 import org.slf4j.Logger;
@@ -23,279 +45,498 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.IntConsumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * 游标分页拦截器
- * <p>
- * 仅在 {@link CursorContext} 激活时（Excel导出场景）生效，对普通查询零影响。
- * 拦截 Executor.query（6 参数签名），在 SQL 进入 StatementHandler 前用 JSqlParser AST 改写，
- * 自动处理子查询、UNION、字符串字面量、注释等边界场景。
- * <p>
- * 之所以选择 Executor 级别拦截：MappedStatement 与 BoundSql 都是方法参数，
- * 可以直接通过 BoundSql 的公开构造函数创建新实例并替换 args[5]，
- * 完全避免反射改写 BoundSql.sql / parameterMappings 等私有字段。
- * <p>
- * SQL 改写逻辑：
- * <ol>
- *     <li>追加游标 WHERE 条件：单字段为 {@code col > lastId}；多字段为元组比较 {@code (col1, col2) > (v1, v2)}</li>
- *     <li>替换最外层 ORDER BY 为按全部游标列升序：{@code col1 ASC, col2 ASC, ...}</li>
- *     <li>替换最外层 LIMIT/OFFSET 为 {@code LIMIT batchSize}</li>
- * </ol>
- *
- * @author luozhan
- * @since 2026-06-08
+ * 在 Executor.query 入口校验目标查询，使用同一棵 AST 改写最外层游标条件、排序和 LIMIT。
+ * 用新的 BoundSql 和 MappedStatement 让执行器的缓存键与最终 SQL 及参数一致。
  */
-@Intercepts({
-        @Signature(type = Executor.class, method = "query",
-                args = {MappedStatement.class, Object.class, RowBounds.class, ResultHandler.class})
-})
+@Intercepts(@Signature(type = Executor.class, method = "query",
+        args = {MappedStatement.class, Object.class, RowBounds.class, ResultHandler.class}))
 public class CursorPaginationInterceptor implements Interceptor {
 
     private static final Logger log = LoggerFactory.getLogger(CursorPaginationInterceptor.class);
+    private static final String IDENTIFIER = "(?:[\\p{L}_$][\\p{L}\\p{N}_$]*|`(?:``|[^`])+`|\"(?:\"\"|[^\"])+\")";
+    private static final Pattern COLUMN_NAME = Pattern.compile(IDENTIFIER + "(?:\\." + IDENTIFIER + ")*");
+    private static final Pattern IDENTIFIER_PART = Pattern.compile(IDENTIFIER);
+    // JSqlParser 4.6 将大部分聚合函数解析为普通 Function。
+    private static final Set<String> AGGREGATES = new HashSet<>(Arrays.asList(
+            "count", "count_big", "sum", "avg", "min", "max", "any_value", "group_concat", "string_agg", "listagg",
+            "array_agg", "array_concat_agg", "collect", "collect_list", "collect_set", "xmlagg", "json_agg", "jsonb_agg",
+            "json_object_agg", "jsonb_object_agg", "json_arrayagg", "json_objectagg", "bit_and", "bit_or", "bit_xor",
+            "bool_and", "bool_or", "every", "std", "stddev", "stddev_pop", "stddev_samp", "variance", "var_pop",
+            "var_samp", "median", "percentile_cont", "percentile_disc", "mode", "covar_pop", "covar_samp", "corr",
+            "regr_count", "regr_slope", "regr_intercept", "regr_r2", "regr_avgx", "regr_avgy", "regr_sxx", "regr_syy", "regr_sxy"));
 
     @Override
     public Object intercept(Invocation invocation) throws Throwable {
         CursorState state = CursorContext.get();
         if (state == null) {
-            // 游标未激活，直接放行
             return invocation.proceed();
         }
-
         Object[] args = invocation.getArgs();
         MappedStatement ms = (MappedStatement) args[0];
-        Object parameter = args[1];
-
-        if (!shouldRewrite(ms, state)) {
-            // 记录不匹配的返回类型，供 AOP 在游标未生效时给出精确诊断（典型误配：@CursorEntity 未配置）
-            state.recordSkippedResultType(extractResultType(ms));
-            if (log.isDebugEnabled()) {
-                log.debug("游标分页上下文激活，但当前 SQL 返回类型不匹配目标 VO/Entity，直接放行：{}", ms.getId());
-            }
+        Class<?> resultType = extractResultType(ms);
+        if (resultType == null || !(resultType.equals(state.getVoClass())
+                || (resultType != Void.class && resultType.equals(state.getEntityClass())))) {
+            state.recordSkippedResultType(resultType);
+            log.debug("游标分页跳过返回类型不匹配的 SQL：{}", ms.getId());
             return invocation.proceed();
         }
 
-        BoundSql boundSql = ms.getBoundSql(parameter);
-        String originalSql = boundSql.getSql();
-
-        // 解析 ORDER BY 并设置 startIndex / desc（仅在首次执行时解析一次）
-        boolean isFirstQuery = isAllNull(state.getLastIds());
-        if (isFirstQuery) {
-            OrderByInfo orderByInfo = parseOrderBy(originalSql, state.getDbColumns());
-            state.setStartIndex(orderByInfo.startIndex);
-            state.setDesc(orderByInfo.desc);
-            if (log.isDebugEnabled()) {
-                log.debug("游标分页ORDER BY解析完成：startIndex={}, desc={}, orderByCol={}",
-                        orderByInfo.startIndex, orderByInfo.desc, orderByInfo.orderByCol);
+        try {
+            BoundSql boundSql = ms.getBoundSql(args[1]);
+            List<ParameterMapping> mappings = boundSql.getParameterMappings();
+            if (mappings == null) {
+                mappings = Collections.emptyList();
             }
-        }
-        int startIndex = state.getStartIndex();
-        boolean desc = state.isDesc();
-
-        String[] effectiveDbColumns = Arrays.copyOfRange(state.getDbColumns(), startIndex, state.getDbColumns().length);
-        Object[] lastIds = state.getLastIds();
-        Object[] effectiveLastIds = isFirstQuery ? null : Arrays.copyOfRange(lastIds, startIndex, lastIds.length);
-
-        // 过滤掉 null 字段：left join 场景下 tie-breaker 可能为 null，忽略该列的查询条件
-        // 首次查询时不过滤，保持完整字段列表以生成 ORDER BY + LIMIT
-        FilteredCursor cursor = isFirstQuery
-                ? new FilteredCursor(effectiveDbColumns, null, false)
-                : filterNonNullCursor(effectiveDbColumns, effectiveLastIds);
-
-        RewriteResult result = rebuildSqlWithMeta(originalSql,
-                cursor.dbColumns, cursor.lastIds,
-                state.getBatchSize(), desc, !cursor.hasNonNull);
-
-        if (!originalSql.equals(result.sql)) {
-            BoundSql newBoundSql = buildNewBoundSql(ms, boundSql, result);
-            // 用新 BoundSql 包装一个新的 MappedStatement，替换 args[0]，
-            // 下游 CachingExecutor 调 ms.getBoundSql(...) / createCacheKey(...) 都将基于新 SQL
-            args[0] = wrapMappedStatement(ms, newBoundSql);
-            // 标记本批次改写成功，供 AOP 校验游标分页真实生效
-            state.setSqlRewritten(true);
-
-            if (log.isDebugEnabled()) {
-                String op = desc ? "<" : ">";
-                log.debug("游标分页SQL改造完成，cursor=({}) {} ({}), batch={}",
-                        String.join(",", cursor.dbColumns),
-                        op,
-                        joinLastIds(cursor.lastIds != null ? cursor.lastIds : new Object[0]),
-                        state.getBatchSize());
-                log.debug("原始SQL: {}", originalSql);
-                log.debug("改造SQL: {}", result.sql);
+            Select select = parseSelect(numberParameters(boundSql.getSql(), mappings.size()));
+            PlainSelect plain = (PlainSelect) select.getSelectBody();
+            List<Column> columns = new ArrayList<>(state.getDbColumns().length);
+            for (String name : state.getDbColumns()) {
+                columns.add(cursorColumn(name));
             }
+            boolean desc = validateOrder(plain, columns);
+            state.setDesc(desc);
+            if (!state.isValidationOnly()) {
+                BitSet retained = retainedParameters(plain, mappings.size());
+                Object[] lastIds = state.isLastIdsSet() ? state.getLastIds().clone() : null;
+                rewrite(plain, columns, lastIds, mappings.size(), desc, state.getBatchSize());
+                BoundSql rewritten = bindParameters(ms, boundSql, select.toString(), mappings, retained, lastIds);
+                args[0] = wrapMappedStatement(ms, rewritten);
+                state.setSqlRewritten(true);
+            }
+        } catch (IllegalStateException e) {
+            throw new IllegalStateException("游标分页 SQL [" + ms.getId() + "]：" + e.getMessage(), e);
         }
-
         return invocation.proceed();
     }
 
-    /**
-     * 解析原始 SQL 的 ORDER BY，匹配到 {@code dbColumns} 中的索引，并返回方向。
-     * <p>
-     * 匹配规则（优先级）：
-     * 1. 精确匹配（含表别名前缀）
-     * 2. 去掉表别名前缀后匹配
-     * 3. 下划线风格匹配（驼峰转下划线）
-     */
-    private OrderByInfo parseOrderBy(String sql, String[] dbColumns) {
+    private Class<?> extractResultType(MappedStatement ms) {
+        List<ResultMap> resultMaps = ms.getResultMaps();
+        return resultMaps == null || resultMaps.isEmpty() ? null : resultMaps.get(0).getType();
+    }
+
+    private Select parseSelect(String sql) {
+        Statement statement;
         try {
-            Statement stmt = CCJSqlParserUtil.parse(sql);
-            if (!(stmt instanceof PlainSelect)) {
-                return new OrderByInfo(0, false, null); // 无 ORDER BY，默认升序
-            }
-            PlainSelect plain = (PlainSelect) stmt;
-            List<OrderByElement> orderByElements = plain.getOrderByElements();
-            if (orderByElements == null || orderByElements.isEmpty()) {
-                return new OrderByInfo(0, false, null); // 无 ORDER BY，默认升序
-            }
-
-            OrderByElement first = orderByElements.get(0);
-            String orderByCol = first.getExpression().toString();
-            // 去掉表别名前缀
-            int dot = orderByCol.lastIndexOf('.');
-            String orderByName = dot >= 0 ? orderByCol.substring(dot + 1) : orderByCol;
-            boolean desc = !first.isAsc(); // JSqlParser: isAsc() 默认 true
-
-            // 在 dbColumns 中匹配
-            for (int i = 0; i < dbColumns.length; i++) {
-                String col = dbColumns[i];
-                String normalized = toSnakeCase(col);
-                int colDot = normalized.lastIndexOf('.');
-                String colName = colDot >= 0 ? normalized.substring(colDot + 1) : normalized;
-
-                if (orderByName.equalsIgnoreCase(colName) ||
-                        orderByName.equalsIgnoreCase(col)) {
-                    return new OrderByInfo(i, desc, orderByCol);
+            // Statement() 要求读到 EOF；parseStatement 只执行一次解析，并保留解析超时保护。
+            statement = CCJSqlParserUtil.parseStatement(CCJSqlParserUtil.newParser(sql).withAllowComplexParsing(true));
+        } catch (JSQLParserException e) {
+            throw new IllegalStateException("无法解析为单条 SELECT（语法错误、多语句或不支持的语法）", e);
+        }
+        if (!(statement instanceof Select) || !(((Select) statement).getSelectBody() instanceof PlainSelect)) {
+            throw new IllegalStateException("只支持顶层普通 SELECT，不支持 UNION 等集合查询");
+        }
+        Select select = (Select) statement;
+        PlainSelect plain = (PlainSelect) select.getSelectBody();
+        if (plain.getDistinct() != null || plain.getGroupBy() != null || plain.getHaving() != null) {
+            throw new IllegalStateException("不支持顶层 DISTINCT、GROUP BY 或 HAVING");
+        }
+        if (plain.getFromItem() == null || plain.getIntoTables() != null || plain.isForUpdate()
+                || plain.getFetch() != null || plain.getTop() != null || plain.getFirst() != null || plain.getSkip() != null
+                || plain.getOracleHierarchical() != null || plain.isOracleSiblings() || plain.getWindowDefinitions() != null
+                || plain.getKsqlWindow() != null || plain.isEmitChanges() || plain.getForXmlPath() != null) {
+            throw new IllegalStateException("查询包含不支持游标改写的顶层 SELECT 子句");
+        }
+        ExpressionVisitorAdapter visitor = new ExpressionVisitorAdapter() {
+            @Override
+            public void visit(Function function) {
+                List<String> name = function.getMultipartName();
+                if (function.isDistinct() || function.isUnique() || function.getKeep() != null
+                        || AGGREGATES.contains(identifierKey(name.get(name.size() - 1)))) {
+                    rejectAggregate();
+                }
+                super.visit(function);
+                if (function.getNamedParameters() != null) {
+                    function.getNamedParameters().accept(this);
                 }
             }
 
-            // 未匹配到
-            log.error("ORDER BY 字段 '{}' 不在 @CursorField 列表 {} 中，游标分页无法确定排序方向", orderByName, Arrays.toString(dbColumns));
-            throw new IllegalStateException("ORDER BY 字段 '" + orderByName + "' 未在 @CursorField 中配置");
-        } catch (IllegalStateException e) {
-            throw e;
-        } catch (Exception e) {
-            log.warn("解析 ORDER BY 失败，使用默认升序: {}", e.getMessage());
-            return new OrderByInfo(0, false, null);
+            @Override
+            public void visit(MySQLGroupConcat expression) {
+                rejectAggregate();
+            }
+
+            @Override
+            public void visit(JsonAggregateFunction expression) {
+                rejectAggregate();
+            }
+
+            @Override
+            public void visit(AnalyticExpression expression) {
+                rejectAggregate();
+            }
+
+            @Override
+            public void visit(SubSelect subSelect) {
+                // 只判断顶层 SELECT 的语义，不进入标量子查询。
+            }
+        };
+        for (SelectItem item : plain.getSelectItems()) {
+            item.accept(visitor);
         }
-    }
-
-    private static class OrderByInfo {
-        final int startIndex;
-        final boolean desc;
-        final String orderByCol;
-
-        OrderByInfo(int startIndex, boolean desc, String orderByCol) {
-            this.startIndex = startIndex;
-            this.desc = desc;
-            this.orderByCol = orderByCol;
-        }
-    }
-
-    /**
-     * 过滤出非 null 的游标列及其对应的 lastId。
-     */
-    private FilteredCursor filterNonNullCursor(String[] effectiveDbColumns, Object[] effectiveLastIds) {
-        List<String> nonNullDbCols = new ArrayList<>();
-        List<Object> nonNullLastIds = new ArrayList<>();
-        for (int i = 0; i < effectiveLastIds.length; i++) {
-            if (effectiveLastIds[i] != null) {
-                nonNullDbCols.add(effectiveDbColumns[i]);
-                nonNullLastIds.add(effectiveLastIds[i]);
+        if (plain.getOrderByElements() != null) {
+            for (OrderByElement order : plain.getOrderByElements()) {
+                order.getExpression().accept(visitor);
             }
         }
-        return new FilteredCursor(
-                nonNullDbCols.toArray(new String[0]),
-                nonNullLastIds.toArray(new Object[0]),
-                !nonNullDbCols.isEmpty()
-        );
+        return select;
     }
 
-    private static class FilteredCursor {
-        final String[] dbColumns;
-        final Object[] lastIds;
-        final boolean hasNonNull;
-
-        FilteredCursor(String[] dbColumns, Object[] lastIds, boolean hasNonNull) {
-            this.dbColumns = dbColumns;
-            this.lastIds = lastIds;
-            this.hasNonNull = hasNonNull;
-        }
+    private static void rejectAggregate() {
+        throw new IllegalStateException("不支持顶层 SELECT 中的聚合或窗口函数");
     }
 
-    /**
-     * 判断数组是否全部为 null。
-     */
-    private boolean isAllNull(Object[] arr) {
-        if (arr == null) {
-            return true;
+    /** 校验排序前缀，并用原 SQL 中的限定符/引号补充 WHERE 所需的真实列。 */
+    private boolean validateOrder(PlainSelect plain, List<Column> columns) {
+        List<OrderByElement> order = plain.getOrderByElements();
+        Map<String, Expression> projectedNames = new HashMap<>();
+        for (SelectItem item : plain.getSelectItems()) {
+            if (item instanceof SelectExpressionItem) {
+                SelectExpressionItem projection = (SelectExpressionItem) item;
+                Expression expression = projection.getExpression();
+                String name = projection.getAlias() != null ? projection.getAlias().getName()
+                        : expression instanceof Column ? ((Column) expression).getColumnName() : null;
+                if (name != null) {
+                    String key = identifierKey(name);
+                    projectedNames.put(key, projectedNames.containsKey(key) ? null : expression);
+                }
+            }
         }
-        for (Object o : arr) {
-            if (o != null) {
+
+        if (order == null || order.isEmpty()) {
+            // 未限定的 ORDER BY 可能优先引用投影别名，而 WHERE 始终引用真实列。
+            for (int i = 0; i < columns.size(); i++) {
+                Column column = columns.get(i);
+                String key = identifierKey(column.getColumnName());
+                if (column.getTable() == null && projectedNames.containsKey(key)) {
+                    Expression projection = projectedNames.get(key);
+                    if (!(projection instanceof Column) || !matches(column, (Column) projection)) {
+                        throw new IllegalStateException("@CursorField " + column + " 被 SELECT 投影覆盖，请声明表别名");
+                    }
+                    columns.set(i, (Column) projection);
+                }
+            }
+            return false;
+        }
+        if (order.size() < columns.size()) {
+            throw new IllegalStateException("ORDER BY 必须以完整的 @CursorField 声明顺序开头：" + columns);
+        }
+        boolean desc = !order.get(0).isAsc();
+        OrderByElement.NullOrdering defaultNulls = desc ? OrderByElement.NullOrdering.NULLS_LAST
+                : OrderByElement.NullOrdering.NULLS_FIRST;
+        for (int i = 0; i < columns.size(); i++) {
+            OrderByElement element = order.get(i);
+            Column expected = columns.get(i);
+            Expression expression = element.getExpression();
+            if (expression instanceof Column && ((Column) expression).getTable() == null) {
+                String key = identifierKey(((Column) expression).getColumnName());
+                if (projectedNames.containsKey(key)) {
+                    expression = projectedNames.get(key);
+                }
+            }
+            if (!(expression instanceof Column) || !matches(expected, (Column) expression)) {
+                throw new IllegalStateException("ORDER BY 第 " + (i + 1) + " 项必须与 @CursorField " + expected + " 匹配");
+            }
+            if (element.isAsc() == desc) {
+                throw new IllegalStateException("ORDER BY 的 @CursorField 排序方向必须一致");
+            }
+            if (element.getNullOrdering() != null && element.getNullOrdering() != defaultNulls) {
+                throw new IllegalStateException("ORDER BY 的 NULLS 顺序不兼容（ASC NULLS FIRST / DESC NULLS LAST）");
+            }
+            Column actual = (Column) expression;
+            columns.set(i, new Column(actual.getTable() == null ? expected.getTable() : actual.getTable(),
+                    actual.getColumnName()));
+        }
+        return desc;
+    }
+
+    private boolean matches(Column expected, Column actual) {
+        return identifierKey(expected.getColumnName()).equals(identifierKey(actual.getColumnName()))
+                && (expected.getTable() == null || actual.getTable() == null
+                || sameQualifier(expected.getTable(), actual.getTable()));
+    }
+
+    private boolean sameQualifier(Table left, Table right) {
+        List<String> leftParts = left.getNameParts();
+        List<String> rightParts = right.getNameParts();
+        if (leftParts.size() != rightParts.size()) {
+            return false;
+        }
+        for (int i = 0; i < leftParts.size(); i++) {
+            if (!identifierKey(leftParts.get(i)).equals(identifierKey(rightParts.get(i)))) {
                 return false;
             }
         }
         return true;
     }
 
-    private String joinLastIds(Object[] lastIds) {
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < lastIds.length; i++) {
-            if (i > 0) {
-                sb.append(",");
-            }
-            sb.append(lastIds[i]);
+    private static String identifierKey(String name) {
+        if (name == null) {
+            return "";
         }
-        return sb.toString();
+        if (name.length() > 1 && name.startsWith("`") && name.endsWith("`")) {
+            name = name.substring(1, name.length() - 1).replace("``", "`");
+        } else if (name.length() > 1 && name.startsWith("\"") && name.endsWith("\"")) {
+            name = name.substring(1, name.length() - 1).replace("\"\"", "\"");
+        }
+        return name.toLowerCase(Locale.ROOT);
     }
 
-    /**
-     * 基于改写结果构造新的 BoundSql。
-     * <p>
-     * 1) 通过公开构造函数直接传入新 SQL 与裁剪后的 parameterMappings；
-     * 2) 拷贝原 BoundSql 上的 additionalParameter（动态 SQL foreach 等会注册）。
-     */
-    private BoundSql buildNewBoundSql(MappedStatement ms, BoundSql boundSql, RewriteResult result) {
-        List<ParameterMapping> originalMappings = boundSql.getParameterMappings();
-        if (originalMappings == null) {
-            originalMappings = Collections.emptyList();
+    private Column cursorColumn(String name) {
+        if (name == null || !COLUMN_NAME.matcher(name).matches()) {
+            throw new IllegalStateException("@CursorField 必须声明数据库列名（可带表别名）");
         }
-
-        List<ParameterMapping> mappings;
-        if (result.removedPlaceholders > 0 && originalMappings.size() >= result.removedPlaceholders) {
-            int kept = originalMappings.size() - result.removedPlaceholders;
-            mappings = new ArrayList<>(originalMappings.subList(0, kept));
-        } else {
-            mappings = new ArrayList<>(originalMappings);
+        List<String> parts = new ArrayList<>();
+        Matcher matcher = IDENTIFIER_PART.matcher(name);
+        while (matcher.find()) {
+            parts.add(matcher.group());
         }
-
-        BoundSql newBoundSql = new BoundSql(
-                ms.getConfiguration(),
-                result.sql,
-                mappings,
-                boundSql.getParameterObject());
-
-        // 拷贝 additionalParameter（按原 mappings 中注册过的 property 复制）
-        for (ParameterMapping pm : originalMappings) {
-            String prop = pm.getProperty();
-            if (boundSql.hasAdditionalParameter(prop)) {
-                newBoundSql.setAdditionalParameter(prop, boundSql.getAdditionalParameter(prop));
-            }
+        int last = parts.size() - 1;
+        String column = parts.get(last);
+        if (column.charAt(0) != '`' && column.charAt(0) != '"') {
+            parts.set(last, toSnakeCase(column));
         }
-        return newBoundSql;
+        return new Column(parts);
     }
 
-    /**
-     * 用一个返回固定 BoundSql 的 SqlSource 包装出新的 MappedStatement。
-     * <p>
-     * 这里复制原 ms 的全部元信息（resultMaps/cache/keyGenerator/lang 等），
-     * 仅替换 SqlSource，使下游 {@code ms.getBoundSql(parameter)} 返回我们改写后的 BoundSql。
-     */
+    private String toSnakeCase(String column) {
+        StringBuilder snake = new StringBuilder(column.length() + 4);
+        for (int i = 0; i < column.length(); i++) {
+            char ch = column.charAt(i);
+            if (Character.isUpperCase(ch)) {
+                if (i > 0 && (Character.isLowerCase(column.charAt(i - 1)) || Character.isDigit(column.charAt(i - 1)))) {
+                    snake.append('_');
+                }
+                ch = Character.toLowerCase(ch);
+            }
+            snake.append(ch);
+        }
+        return snake.toString();
+    }
+
+    private void rewrite(PlainSelect plain, List<Column> columns, Object[] lastIds, int originalCount,
+                         boolean desc, int batchSize) {
+        if (lastIds != null) {
+            Expression cursor = afterKey(columns, lastIds, originalCount, desc);
+            Expression where = plain.getWhere();
+            plain.setWhere(where == null ? cursor : new AndExpression(groupDisjunction(where), groupDisjunction(cursor)));
+        }
+
+        List<OrderByElement> orderBy = new ArrayList<>(columns.size());
+        List<OrderByElement> oldOrder = plain.getOrderByElements();
+        for (int i = 0; i < columns.size(); i++) {
+            OrderByElement element = oldOrder == null || oldOrder.isEmpty()
+                    ? new OrderByElement().withExpression(columns.get(i)).withAsc(!desc) : oldOrder.get(i);
+            element.setAscDescPresent(true);
+            orderBy.add(element);
+        }
+        plain.setOrderByElements(orderBy);
+        plain.setLimit(new Limit().withRowCount(new LongValue(batchSize)));
+        plain.setOffset(null);
+    }
+
+    private Expression afterKey(List<Column> columns, Object[] keys, int originalCount, boolean desc) {
+        for (int i = 0; i < keys.length; i++) {
+            if (keys[i] == null && (keys.length != 2 || i != 1)) {
+                throw new IllegalStateException("游标字段 " + columns.get(i) + " 不允许为 null");
+            }
+        }
+        Column first = columns.get(0);
+        JdbcParameter firstKey = new JdbcParameter(originalCount + 1, true);
+        if (keys.length == 1) {
+            return compare(desc ? new MinorThan() : new GreaterThan(), first, firstKey);
+        }
+        // 双字段允许副键为 null：ASC 时在非空键之前，DESC 时在其后。
+        if (keys.length == 2 && (desc || keys[1] == null)) {
+            Expression laterGroup = compare(desc ? new MinorThan() : new GreaterThan(), first, firstKey);
+            if (desc && keys[1] == null) {
+                return laterGroup;
+            }
+            Column second = columns.get(1);
+            Expression laterSecondary = desc
+                    ? new OrExpression(compare(new MinorThan(), second, new JdbcParameter(originalCount + 2, true)),
+                            isNull(second, false))
+                    : isNull(second, true);
+            Expression sameGroup = new AndExpression(compare(new EqualsTo(), first, firstKey), groupDisjunction(laterSecondary));
+            return new OrExpression(laterGroup, new Parenthesis(sameGroup));
+        }
+        List<Expression> params = new ArrayList<>(keys.length);
+        for (int i = 0; i < keys.length; i++) {
+            params.add(new JdbcParameter(originalCount + i + 1, true));
+        }
+        return compare(desc ? new MinorThan() : new GreaterThan(),
+                new RowConstructor().withExprList(new ExpressionList(new ArrayList<>(columns))),
+                new RowConstructor().withExprList(new ExpressionList(params)));
+    }
+
+    private Expression groupDisjunction(Expression expression) {
+        return expression instanceof OrExpression || expression instanceof XorExpression
+                ? new Parenthesis(expression) : expression;
+    }
+
+    private Expression compare(BinaryExpression expression, Expression left, Expression right) {
+        expression.setLeftExpression(left);
+        expression.setRightExpression(right);
+        return expression;
+    }
+
+    private Expression isNull(Column column, boolean not) {
+        return new IsNullExpression().withLeftExpression(column).withNot(not);
+    }
+
+    /** 先按原 SQL 的词法顺序给每个 JDBC 参数编号，不触碰引号或注释中的问号。 */
+    private String numberParameters(String sql, int expectedCount) {
+        if (sql == null || sql.trim().isEmpty()) {
+            throw new IllegalStateException("目标查询 SQL 为空");
+        }
+        if (sql.indexOf('?') < 0) {
+            requireParameterCount(0, expectedCount);
+            return sql;
+        }
+        CCJSqlParserTokenManager lexer = lexer(sql);
+        StringBuilder numbered = new StringBuilder(sql.length());
+        int previous = 0;
+        int count = 0;
+        try {
+            for (Token token = lexer.getNextToken(); token.kind != CCJSqlParserTokenManager.EOF; token = lexer.getNextToken()) {
+                if ("?".equals(token.image)) {
+                    int end = token.absoluteBegin; // JSqlParser 的绝对坐标从 1 起，正好是问号后的字符串索引。
+                    if (end <= previous || end > sql.length() || sql.charAt(end - 1) != '?'
+                            || (end < sql.length() && Character.isDigit(sql.charAt(end)))) {
+                        throw parameterMismatch();
+                    }
+                    numbered.append(sql, previous, end).append(++count);
+                    previous = end;
+                }
+            }
+        } catch (TokenMgrException e) {
+            throw new IllegalStateException("无法解析目标 SQL 的词法", e);
+        }
+        requireParameterCount(count, expectedCount);
+        return numbered.append(sql, previous, sql.length()).toString();
+    }
+
+    private void requireParameterCount(int actual, int expected) {
+        if (actual != expected) {
+            throw new IllegalStateException("JDBC 占位符数量与 ParameterMapping 不匹配：" + actual + " != " + expected);
+        }
+    }
+
+    private BitSet retainedParameters(PlainSelect plain, int count) {
+        BitSet retained = new BitSet(count + 1);
+        retained.set(1, count + 1);
+        String discarded = PlainSelect.orderByToString(plain.getOrderByElements())
+                + (plain.getLimit() == null ? "" : plain.getLimit().toString())
+                + (plain.getOffset() == null ? "" : plain.getOffset().toString());
+        stripNumbers(discarded, index -> {
+            if (!retained.get(index)) {
+                throw parameterMismatch();
+            }
+            retained.clear(index);
+        });
+        return retained;
+    }
+
+    private BoundSql bindParameters(MappedStatement ms, BoundSql original, String sql, List<ParameterMapping> originalMappings,
+                                    BitSet retained, Object[] lastIds) {
+        List<ParameterMapping> mappings = new ArrayList<>();
+        Set<String> usedRoots = new HashSet<>(original.getAdditionalParameters().keySet());
+        for (ParameterMapping mapping : originalMappings) {
+            usedRoots.add(new PropertyTokenizer(mapping.getProperty()).getName());
+        }
+        String root = "__exportExcelCursor";
+        while (usedRoots.contains(root)) {
+            root += "_";
+        }
+        final String cursorRoot = root;
+        int originalCount = originalMappings.size();
+        String jdbcSql = stripNumbers(sql, index -> {
+            if (index <= originalCount) {
+                if (!retained.get(index)) {
+                    throw parameterMismatch();
+                }
+                retained.clear(index);
+                mappings.add(originalMappings.get(index - 1));
+            } else {
+                int cursorIndex = index - originalCount - 1;
+                if (lastIds == null || cursorIndex >= lastIds.length || lastIds[cursorIndex] == null) {
+                    throw parameterMismatch();
+                }
+                mappings.add(new ParameterMapping.Builder(ms.getConfiguration(), cursorRoot + "[" + cursorIndex + "]",
+                        lastIds[cursorIndex].getClass()).build());
+            }
+        });
+        if (!retained.isEmpty()) {
+            throw parameterMismatch();
+        }
+        BoundSql rewritten = new BoundSql(ms.getConfiguration(), jdbcSql, mappings, original.getParameterObject());
+        rewritten.getAdditionalParameters().putAll(original.getAdditionalParameters());
+        if (lastIds != null) {
+            rewritten.setAdditionalParameter(cursorRoot, lastIds);
+        }
+        return rewritten;
+    }
+
+    /** 恢复 JDBC 的裸问号，按最终 SQL 的实际顺序消费编号。 */
+    private String stripNumbers(String sql, IntConsumer consumer) {
+        if (sql.indexOf('?') < 0) {
+            return sql;
+        }
+        CCJSqlParserTokenManager lexer = lexer(sql);
+        StringBuilder jdbc = new StringBuilder(sql.length());
+        int previous = 0;
+        try {
+            for (Token token = lexer.getNextToken(); token.kind != CCJSqlParserTokenManager.EOF; token = lexer.getNextToken()) {
+                if (!"?".equals(token.image)) {
+                    continue;
+                }
+                Token number = lexer.getNextToken();
+                int end = number.absoluteEnd - 1;
+                if (number.kind != CCJSqlParserTokenManager.S_LONG || number.absoluteBegin != token.absoluteEnd
+                        || end > sql.length() || token.absoluteBegin <= previous
+                        || sql.charAt(token.absoluteBegin - 1) != '?') {
+                    throw parameterMismatch();
+                }
+                int index = Integer.parseInt(number.image);
+                if (index < 1) {
+                    throw parameterMismatch();
+                }
+                consumer.accept(index);
+                jdbc.append(sql, previous, token.absoluteBegin);
+                previous = end;
+            }
+        } catch (TokenMgrException | NumberFormatException e) {
+            throw new IllegalStateException("无法核对改写 SQL 的 JDBC 占位符", e);
+        }
+        return jdbc.append(sql, previous, sql.length()).toString();
+    }
+
+    private CCJSqlParserTokenManager lexer(String sql) {
+        CCJSqlParserTokenManager lexer = new CCJSqlParserTokenManager(new SimpleCharStream(new StringProvider(sql)));
+        lexer.configuration = new FeatureConfiguration();
+        return lexer;
+    }
+
+    private IllegalStateException parameterMismatch() {
+        return new IllegalStateException("JDBC 占位符编号与 ParameterMapping 不匹配");
+    }
+
+    /** 用固定 BoundSql 替换 SqlSource，其余 MappedStatement 元数据保留。 */
     private MappedStatement wrapMappedStatement(MappedStatement ms, BoundSql newBoundSql) {
-        SqlSource newSqlSource = new BoundSqlSqlSource(newBoundSql);
         MappedStatement.Builder builder = new MappedStatement.Builder(
-                ms.getConfiguration(), ms.getId(), newSqlSource, ms.getSqlCommandType());
+                ms.getConfiguration(), ms.getId(), parameter -> newBoundSql, ms.getSqlCommandType());
         builder.resource(ms.getResource());
         builder.fetchSize(ms.getFetchSize());
         builder.statementType(ms.getStatementType());
@@ -307,7 +548,13 @@ public class CursorPaginationInterceptor implements Interceptor {
             builder.keyColumn(String.join(",", ms.getKeyColumns()));
         }
         builder.timeout(ms.getTimeout());
-        builder.parameterMap(ms.getParameterMap());
+        ParameterMap parameterMap = ms.getParameterMap();
+        // MappedStatement 会在 BoundSql 没有映射时回退到 ParameterMap；不能补回已删除的旧参数。
+        if (newBoundSql.getParameterMappings().isEmpty() && !parameterMap.getParameterMappings().isEmpty()) {
+            parameterMap = new ParameterMap.Builder(ms.getConfiguration(), parameterMap.getId(), parameterMap.getType(),
+                    Collections.emptyList()).build();
+        }
+        builder.parameterMap(parameterMap);
         builder.resultMaps(ms.getResultMaps());
         builder.resultSetType(ms.getResultSetType());
         builder.cache(ms.getCache());
@@ -316,304 +563,10 @@ public class CursorPaginationInterceptor implements Interceptor {
         builder.resultOrdered(ms.isResultOrdered());
         builder.lang(ms.getLang());
         builder.databaseId(ms.getDatabaseId());
+        builder.dirtySelect(ms.isDirtySelect());
         if (ms.getResultSets() != null && ms.getResultSets().length > 0) {
             builder.resultSets(String.join(",", ms.getResultSets()));
         }
         return builder.build();
-    }
-
-    /**
-     * 包装一个固定 BoundSql 的 SqlSource，无视入参始终返回同一个 BoundSql。
-     */
-    private static final class BoundSqlSqlSource implements SqlSource {
-        private final BoundSql boundSql;
-
-        BoundSqlSqlSource(BoundSql boundSql) {
-            this.boundSql = boundSql;
-        }
-
-        @Override
-        public BoundSql getBoundSql(Object parameterObject) {
-            return boundSql;
-        }
-    }
-
-    /**
-     * 判断当前 MappedStatement 是否为本次游标导出需要改写的目标 SQL。
-     * <p>
-     * 匹配规则（满足其一即可）：
-     * 1. MappedStatement 的返回类型等于 {@link CursorState#getVoClass()}
-     * 2. MappedStatement 的返回类型等于 {@link CursorState#getEntityClass()}
-     */
-    private boolean shouldRewrite(MappedStatement ms, CursorState state) {
-        Class<?> resultType = extractResultType(ms);
-        if (resultType == null || state == null) {
-            return false;
-        }
-        Class<?> voClass = state.getVoClass();
-        if (voClass != null && voClass.equals(resultType)) {
-            return true;
-        }
-        Class<?> entityClass = state.getEntityClass();
-        return entityClass != null
-                && !entityClass.equals(Void.class)
-                && entityClass.equals(resultType);
-    }
-
-    /**
-     * 提取 MappedStatement 的主返回类型。优先取第一个 ResultMap 的 type。
-     */
-    private Class<?> extractResultType(MappedStatement ms) {
-        List<ResultMap> resultMaps = ms.getResultMaps();
-        if (resultMaps != null && !resultMaps.isEmpty()) {
-            return resultMaps.get(0).getType();
-        }
-        return null;
-    }
-
-    /**
-     * 兼容旧签名的 SQL 改造入口，默认 ASC 方向、非首次查询。
-     */
-    RewriteResult rebuildSqlWithMeta(String sql, String[] dbColumns, Object[] lastIds, int batchSize) {
-        boolean desc = false;
-        boolean isFirstQuery = isAllNull(lastIds);
-        return rebuildSqlWithMeta(sql, dbColumns, lastIds, batchSize, desc, isFirstQuery);
-    }
-
-    /**
-     * 改造 SQL 并返回元数据（包含被替换子句中的 ? 占位符数量），
-     * 供拦截器在重建 BoundSql 时同步裁剪 parameterMappings。
-     *
-     * @param sql          原始 SQL
-     * @param dbColumns    有效游标字段数组（已按 startIndex 截取）
-     * @param lastIds      有效 lastIds 数组；首次查询时为 null
-     * @param batchSize    每批数量
-     * @param desc         true=降序，false=升序
-     * @param isFirstQuery 首次查询（lastIds 全为 null）时不生成 WHERE 条件
-     */
-    RewriteResult rebuildSqlWithMeta(String sql, String[] dbColumns, Object[] lastIds,
-                                     int batchSize, boolean desc, boolean isFirstQuery) {
-        if (dbColumns == null || dbColumns.length == 0) {
-            return new RewriteResult(sql, 0);
-        }
-        if (!isFirstQuery && (lastIds == null || lastIds.length != dbColumns.length)) {
-            throw new IllegalArgumentException("lastIds 长度必须与 dbColumns 一致");
-        }
-        Statement stmt;
-        try {
-            stmt = CCJSqlParserUtil.parse(sql);
-        } catch (Exception e) {
-            log.warn("游标分页SQL解析失败，回退原SQL: {}", e.getMessage());
-            return new RewriteResult(sql, 0);
-        }
-        if (!(stmt instanceof Select)) {
-            return new RewriteResult(sql, 0);
-        }
-        Select select = ((Select) stmt);
-        SelectBody selectBody = select.getSelectBody();
-        if (!(selectBody instanceof PlainSelect)) {
-            return new RewriteResult(sql, 0);
-        }
-        PlainSelect plain = (PlainSelect) selectBody;
-
-        // 在替换前统计即将被丢弃子句中的占位符数量（基于 AST，无需扫描整段 SQL）
-        int removedPlaceholders = countPlaceholdersInReplacedClauses(plain);
-
-        // 1) 追加游标 WHERE 条件（首次查询跳过）
-        if (!isFirstQuery) {
-            Expression cursorCond = buildCursorCondition(dbColumns, lastIds, desc);
-            Expression where = plain.getWhere();
-            plain.setWhere(where == null ? cursorCond : new AndExpression(where, cursorCond));
-        }
-
-        // 2) 替换最外层 ORDER BY 为所有游标列按统一方向排序
-        List<OrderByElement> orderBy = new ArrayList<>(dbColumns.length);
-        for (String col : dbColumns) {
-            OrderByElement ob = new OrderByElement();
-            ob.setExpression(parseColumn(col));
-            ob.setAsc(!desc);
-            ob.setAscDescPresent(true);
-            orderBy.add(ob);
-        }
-        plain.setOrderByElements(orderBy);
-
-        // 3) 替换最外层 LIMIT/OFFSET
-        Limit limit = new Limit();
-        limit.setRowCount(new LongValue(batchSize));
-        plain.setLimit(limit);
-        plain.setOffset(null);
-
-        return new RewriteResult(select.toString(), removedPlaceholders);
-    }
-
-    /**
-     * 构造游标 WHERE 表达式：
-     * <ul>
-     *     <li>单字段：直接 AST 构造 {@code col > literal} 或 {@code col < literal}</li>
-     *     <li>多字段：拼接元组字符串后交给 JSqlParser 解析，避免不同 JSqlParser 版本 RowConstructor API 差异</li>
-     * </ul>
-     *
-     * @param desc true=降序（使用 <），false=升序（使用 >）
-     */
-    private Expression buildCursorCondition(String[] dbColumns, Object[] lastIds, boolean desc) {
-        if (dbColumns.length == 1) {
-            if (desc) {
-                MinorThan cond = new MinorThan();
-                cond.setLeftExpression(parseColumn(dbColumns[0]));
-                cond.setRightExpression(toLiteral(lastIds[0]));
-                return cond;
-            } else {
-                GreaterThan cond = new GreaterThan();
-                cond.setLeftExpression(parseColumn(dbColumns[0]));
-                cond.setRightExpression(toLiteral(lastIds[0]));
-                return cond;
-            }
-        }
-        StringBuilder cols = new StringBuilder("(");
-        StringBuilder vals = new StringBuilder("(");
-        for (int i = 0; i < dbColumns.length; i++) {
-            if (i > 0) {
-                cols.append(", ");
-                vals.append(", ");
-            }
-            cols.append(toSnakeCase(dbColumns[i]));
-            vals.append(toLiteralString(lastIds[i]));
-        }
-        cols.append(")");
-        vals.append(")");
-        String op = desc ? " < " : " > ";
-        String tuple = cols + op + vals;
-        try {
-            return CCJSqlParserUtil.parseCondExpression(tuple);
-        } catch (Exception e) {
-            throw new IllegalStateException("元组游标条件解析失败：" + tuple, e);
-        }
-    }
-
-    /**
-     * 统计即将被替换的 ORDER BY / LIMIT / OFFSET 子句中的 JdbcParameter(?) 数量。
-     * <p>
-     * 利用 JSqlParser AST 节点类型直接判断，相比对全量 SQL 字符扫描更精确，
-     * 也无需关心字符串字面量、注释等边界场景。
-     * <p>
-     * 标准游标流程下 MyBatis-Plus 分页插件已被禁用（IPage.size = -1），通常返回 0；
-     * 仅当用户在 Mapper XML 中手写了 LIMIT #{size}、OFFSET #{offset}
-     * 等占位符时，才会有正值需要裁剪。
-     */
-    private int countPlaceholdersInReplacedClauses(PlainSelect plain) {
-        int count = 0;
-
-        Limit limit = plain.getLimit();
-        if (limit != null) {
-            if (limit.getRowCount() instanceof JdbcParameter) {
-                count++;
-            }
-            // MySQL 风格 LIMIT offset, rowCount
-            if (limit.getOffset() instanceof JdbcParameter) {
-                count++;
-            }
-        }
-
-        Offset offset = plain.getOffset();
-        if (offset != null && offset.getOffset() instanceof JdbcParameter) {
-            count++;
-        }
-
-        List<OrderByElement> orderBy = plain.getOrderByElements();
-        if (orderBy != null) {
-            for (OrderByElement elem : orderBy) {
-                if (elem.getExpression() instanceof JdbcParameter) {
-                    count++;
-                }
-            }
-        }
-
-        return count;
-    }
-
-    /**
-     * 解析游标字段名，支持表别名前缀（如 "t.id"）。
-     * 同时将驼峰命名（idName）自动转换为数据库列名风格的下划线命名（id_name）。
-     */
-    private Column parseColumn(String name) {
-        return new Column(toSnakeCase(name));
-    }
-
-    /**
-     * 驼峰转下划线，保留表别名前缀（如 "t.idName" -&gt; "t.id_name"）。
-     * 字符遍历实现，零正则、零额外对象分配热点；
-     * 连续大写不拆分（如 "userID" -&gt; "user_id"、"URLPath" -&gt; "urlpath"）。
-     */
-    private String toSnakeCase(String name) {
-        if (name == null || name.isEmpty()) {
-            return name;
-        }
-        int dot = name.lastIndexOf('.');
-        String prefix = dot >= 0 ? name.substring(0, dot + 1) : "";
-        String column = dot >= 0 ? name.substring(dot + 1) : name;
-
-        StringBuilder sb = new StringBuilder(column.length() + 4);
-        for (int i = 0; i < column.length(); i++) {
-            char c = column.charAt(i);
-            if (Character.isUpperCase(c)) {
-                if (i > 0) {
-                    char prev = column.charAt(i - 1);
-                    if (Character.isLowerCase(prev) || Character.isDigit(prev)) {
-                        sb.append('_');
-                    }
-                }
-                sb.append(Character.toLowerCase(c));
-            } else {
-                sb.append(c);
-            }
-        }
-        return prefix + sb;
-    }
-
-    /**
-     * lastId 字面量序列化：数字直出，布尔转 1/0，其他类型用单引号字符串包装并转义单引号。
-     */
-    private String literalSql(Object v) {
-        if (v == null) {
-            return "0";
-        }
-        if (v instanceof Number) {
-            return v.toString();
-        }
-        if (v instanceof Boolean) {
-            return ((Boolean) v) ? "1" : "0";
-        }
-        return "'" + v.toString().replace("'", "''") + "'";
-    }
-
-    /**
-     * lastId 字面量序列化为 JSqlParser Expression。
-     */
-    private Expression toLiteral(Object v) {
-        try {
-            return CCJSqlParserUtil.parseExpression(literalSql(v));
-        } catch (Exception e) {
-            throw new IllegalStateException("游标字面量解析失败：" + v, e);
-        }
-    }
-
-    /**
-     * lastId 字面量字符串化（用于元组拼接）。
-     */
-    private String toLiteralString(Object v) {
-        return literalSql(v);
-    }
-
-    /**
-     * SQL 改写结果：包含改写后的 SQL，以及被替换子句中原本存在的占位符数量。
-     */
-    static class RewriteResult {
-        final String sql;
-        final int removedPlaceholders;
-
-        RewriteResult(String sql, int removedPlaceholders) {
-            this.sql = sql;
-            this.removedPlaceholders = removedPlaceholders;
-        }
     }
 }

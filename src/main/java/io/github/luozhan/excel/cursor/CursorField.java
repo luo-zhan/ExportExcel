@@ -10,14 +10,14 @@ import java.lang.annotation.*;
  * <p>
  * 数据库列名解析规则：
  * <ul>
- *     <li>{@link #value()} 非空：直接使用其作为数据库列名，支持表别名前缀（如 {@code "t.id"}、{@code "u.create_time"}）</li>
+ *     <li>{@link #value()} 非空：使用声明的数据库列名，可带表别名前缀；未加引号的列名会转为下划线命名</li>
  *     <li>{@link #value()} 留空：使用VO字段名，驼峰会自动转换为下划线（如 {@code employeeNo} → {@code employee_no}）</li>
  * </ul>
  * <p>
  * <b>多字段复合游标</b>：在 VO 中给多个字段同时标注 {@link CursorField}，每个字段一处注解；
- * 通过 {@link #order()} 显式声明各字段在元组中的位置，拦截器据此生成
- * {@code WHERE (col1, col2) > (?, ?) ORDER BY col1 ASC, col2 ASC}。
- * 这种方式不依赖任何命名约定，VO字段与数据库列的映射完全显式。
+ * 通过 {@link #order()} 显式声明完整唯一键的字段顺序。若原 SQL 指定 ORDER BY，其前缀必须是
+ * 所有游标列，且顺序与声明一致、方向相同。未指定时使用同序的 ASC。
+ * 仅双字段游标的第二列允许为 null，使用 ASC NULLS FIRST、DESC NULLS LAST 的默认顺序；显式声明必须与此相符。
  * <p>
  * <b>VO 与实体类不一致</b>：当 Mapper 返回 DO/Entity 后再转 VO 时，请在 VO 类上额外标注 {@link CursorEntity}
  * 指定真实返回类型，使拦截器能准确命中目标 SQL。

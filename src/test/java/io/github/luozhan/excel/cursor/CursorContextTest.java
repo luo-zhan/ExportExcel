@@ -89,6 +89,59 @@ class CursorContextTest {
     }
 
     @Test
+    @DisplayName("副游标 null 应覆盖上一批的非空值")
+    void shouldReplaceSecondaryCursorWithNull() {
+        CursorContext.activate(new String[]{"main_id", "secondary_id"},
+                new String[]{"mainId", "secondaryId"}, 2, DemoVo.class, Void.class);
+        CursorContext.updateLastIds(new Object[]{10L, 20L});
+
+        CursorContext.updateLastIds(new Object[]{10L, null});
+
+        assertArrayEquals(new Object[]{10L, null}, CursorContext.get().getLastIds());
+    }
+
+    @Test
+    @DisplayName("批次游标应来自最后一条记录，包括 null")
+    void shouldExtractCompleteCursorFromLastRecord() {
+        CursorMetadata metadata = new CursorMetadataResolver().resolve(CursorRow.class);
+
+        Object[] lastIds = metadata.extractLastIds(new CursorRow(9L, null));
+
+        assertArrayEquals(new Object[]{9L, null}, lastIds);
+    }
+
+    @Test
+    @DisplayName("已更新的全 null 游标与首次查询可区分")
+    void shouldDistinguishAllNullKeyFromInitialState() {
+        CursorContext.activate(new String[]{"main_id", "secondary_id"},
+                new String[]{"mainId", "secondaryId"}, 2, DemoVo.class, Void.class);
+        assertFalse(CursorContext.get().isLastIdsSet());
+
+        CursorContext.updateLastIds(new Object[]{null, null});
+
+        assertTrue(CursorContext.get().isLastIdsSet());
+        assertArrayEquals(new Object[]{null, null}, CursorContext.get().getLastIds());
+    }
+
+    @Test
+    void shouldKeepValidationOnlyScopedToActivation() {
+        CursorContext.activate(new String[]{"id"}, new String[]{"id"}, 3, DemoVo.class, Void.class);
+        assertFalse(CursorContext.get().isValidationOnly());
+        CursorContext.get().setValidationOnly(true);
+        assertTrue(CursorContext.get().isValidationOnly());
+
+        CursorContext.clear();
+        CursorContext.activate(new String[]{"id"}, new String[]{"id"}, 3, DemoVo.class, Void.class);
+        assertFalse(CursorContext.get().isValidationOnly());
+    }
+
+    @Test
+    void shouldRejectNonPositiveSqlLimit() {
+        assertThrows(IllegalArgumentException.class,
+                () -> CursorContext.activate(new String[]{"id"}, new String[]{"id"}, 0, DemoVo.class, Void.class));
+    }
+
+    @Test
     @DisplayName("updateLastIds长度不一致时抛异常")
     void shouldRejectMismatchedLastIdsLength() {
         CursorContext.activate(
@@ -130,6 +183,19 @@ class CursorContextTest {
     void shouldRejectMismatchedActivationLengths() {
         assertThrows(IllegalArgumentException.class,
                 () -> CursorContext.activate(new String[]{"id", "name"}, new String[]{"id"}, 100, DemoVo.class, Void.class));
+    }
+
+    private static class CursorRow {
+        @CursorField(order = 0)
+        private final Long mainId;
+
+        @CursorField(order = 1)
+        private final Long secondaryId;
+
+        private CursorRow(Long mainId, Long secondaryId) {
+            this.mainId = mainId;
+            this.secondaryId = secondaryId;
+        }
     }
 
     /**

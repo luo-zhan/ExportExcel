@@ -18,9 +18,9 @@ public class CursorContext {
     /**
      * 激活游标分页上下文（多字段复合游标）。
      *
-     * @param dbColumns    数据库列名数组（可包含表别名前缀），用于 SQL 改造，长度&gt;1 时使用元组比较
+     * @param dbColumns    数据库列名数组（可包含表别名前缀），按声明顺序构成完整的游标键
      * @param voFieldNames VO 字段名数组，与 dbColumns 一一对应，用于从返回对象提取 lastId
-     * @param batchSize    每批查询数量
+     * @param batchSize    实际写入 SQL 的 LIMIT（包括调用方预留的探测行）
      * @param voClass      导出 VO 类型，用于拦截器匹配目标 SQL
      * @param entityClass  Mapper 实际返回的实体类型（可选，DO→VO 场景使用），{@code Void.class} 表示无实体映射
      */
@@ -31,6 +31,9 @@ public class CursorContext {
         }
         if (voFieldNames == null || voFieldNames.length != dbColumns.length) {
             throw new IllegalArgumentException("voFieldNames 长度必须与 dbColumns 一致");
+        }
+        if (batchSize <= 0) {
+            throw new IllegalArgumentException("batchSize（SQL LIMIT）必须大于 0");
         }
         Object[] lastIds = new Object[dbColumns.length];
         STATE.set(new CursorState(dbColumns, voFieldNames, batchSize, lastIds, voClass, entityClass));
@@ -52,25 +55,18 @@ public class CursorContext {
 
     /**
      * 更新 lastIds（每批查询后由 AOP 调用）。
-     * <p>
-     * 只更新非 null 的元素，null 位置保留该字段之前的值。
-     * left join 场景下 tie-breaker 字段可能为 null，此时沿用上一批次该字段的有效值。
      */
     public static void updateLastIds(Object[] lastIds) {
         CursorState state = STATE.get();
         if (state == null) {
             return;
         }
-        int expectedLen = state.getDbColumns().length - state.getStartIndex();
+        int expectedLen = state.getDbColumns().length;
         if (lastIds == null || lastIds.length != expectedLen) {
-            throw new IllegalArgumentException("lastIds 长度必须为 dbColumns.length - startIndex = " + expectedLen);
+            throw new IllegalArgumentException("lastIds 长度必须与 dbColumns 一致: " + expectedLen);
         }
-        Object[] current = state.getLastIds();
-        for (int i = 0; i < lastIds.length; i++) {
-            if (lastIds[i] != null) {
-                current[state.getStartIndex() + i] = lastIds[i];
-            }
-        }
+        System.arraycopy(lastIds, 0, state.getLastIds(), 0, expectedLen);
+        state.setLastIdsSet(true);
     }
 
     /**

@@ -18,7 +18,23 @@ public class PageParamProxy<T> {
     }
 
     public void setPageParam(int pageNum, int pageSize) {
-        pageParamHandler.accept(pageDTO, pageNum, pageSize);
+        setPageParam(pageNum, pageSize, false);
+    }
+
+    /**
+     * 设置分页参数。
+     *
+     * @param countTotal true=本次查询需填充总条数（异步导出采集进度用）
+     */
+    public void setPageParam(int pageNum, int pageSize, boolean countTotal) {
+        pageParamHandler.accept(pageDTO, pageNum, pageSize, countTotal);
+    }
+
+    /**
+     * 读取分页对象上的总条数，未知返回 -1。
+     */
+    public long getTotal() {
+        return pageParamHandler.getTotal(pageDTO);
     }
 
 

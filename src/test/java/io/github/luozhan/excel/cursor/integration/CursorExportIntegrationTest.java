@@ -2,23 +2,31 @@ package io.github.luozhan.excel.cursor.integration;
 
 import io.github.luozhan.excel.core.ExportExcel;
 import io.github.luozhan.excel.core.ExportType;
+import io.github.luozhan.excel.cursor.CursorField;
+import lombok.Data;
+import org.apache.fesod.sheet.annotation.ExcelProperty;
 import org.apache.ibatis.session.SqlSessionFactory;
 import org.apache.poi.ss.usermodel.*;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mybatis.spring.annotation.MapperScan;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.NestedExceptionUtils;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.io.ByteArrayInputStream;
-import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Date;
 import java.util.List;
 
 import static org.hamcrest.Matchers.containsString;
@@ -58,9 +66,9 @@ public class CursorExportIntegrationTest {
     private static final int BATCH_SIZE = 10;
 
     /**
-     * 预期总查询次数：100/10 = 10 次拿到数据，+ 1 次空查询触发退出
+     * 预期总查询次数：前瞻一条数据后，最后一批无需再查询空页。
      */
-    private static final int EXPECTED_QUERY_COUNT = TOTAL_ROWS / BATCH_SIZE + 1;
+    private static final int EXPECTED_QUERY_COUNT = TOTAL_ROWS / BATCH_SIZE;
 
     @Autowired
     private MockMvc mockMvc;
@@ -118,17 +126,11 @@ public class CursorExportIntegrationTest {
     }
 
     @Test
-    @DisplayName("游标分页导出：验证分批查询（batchSize=10，100 条数据应查询 11 次）")
+    @DisplayName("游标分页导出：前瞻一行避免额外查询空页")
     void shouldQueryInBatches() throws Exception {
         TestConfig.cursorQueryCount.set(0);
-        mockMvc.perform(get("/cursor-demo/export"))
-                .andExpect(status().isOk());
-        // batchSize=10, 100 条数据：查 10 次拿到数据 + 第 11 次返回空触发退出
-        int actualCount = TestConfig.cursorQueryCount.get();
-        assertTrue(actualCount > 1, "应分多批查询，实际查询次数：" + actualCount);
-        assertEquals(EXPECTED_QUERY_COUNT, actualCount,
-                TOTAL_ROWS + " 条数据/batchSize=" + BATCH_SIZE
-                        + "，应查询 " + EXPECTED_QUERY_COUNT + " 次（含最后一次空查询）");
+        mockMvc.perform(get("/cursor-demo/export")).andExpect(status().isOk());
+        assertEquals(EXPECTED_QUERY_COUNT, TestConfig.cursorQueryCount.get());
     }
 
     @Test
@@ -141,29 +143,23 @@ public class CursorExportIntegrationTest {
     }
 
     @Test
-    @DisplayName("游标分页 + CSV：分批查询并流式写出全量数据")
-    void shouldExportCsvViaCursorPagination() throws Exception {
-        TestConfig.csvCursorQueryCount.set(0);
-        mockMvc.perform(get("/cursor-demo-csv/export"))
+    @DisplayName("游标分页：历史 type 配置下仍导出完整 XLSX 文件")
+    void shouldExportXlsxViaCursorWithLegacyType() throws Exception {
+        TestConfig.legacyTypeQueryCount.set(0);
+        mockMvc.perform(get("/cursor-demo-legacy-type/export"))
                 .andExpect(status().isOk())
-                .andExpect(header().string("Content-Type", containsString("text/csv")))
-                .andExpect(header().string("Content-Disposition", containsString(".csv")))
+                .andExpect(header().string("Content-Type", containsString("spreadsheetml")))
+                .andExpect(header().string("Content-Disposition", containsString(".xlsx")))
                 .andExpect(result -> {
                     byte[] content = result.getResponse().getContentAsByteArray();
-                    // 跳过 UTF-8 BOM 后解析文本
-                    String csv = new String(content, 3, content.length - 3, StandardCharsets.UTF_8);
-                    String[] lines = csv.split("\\r?\\n");
-                    assertEquals(TOTAL_ROWS + 1, lines.length,
-                            "CSV 应包含 1 行表头 + 全量 " + TOTAL_ROWS + " 条数据");
-                    // 首列为 ID，验证游标分页按 id 升序导出
-                    assertTrue(lines[1].startsWith("1,"), "首行数据 id 应为 1，实际：" + lines[1]);
-                    assertTrue(lines[TOTAL_ROWS].startsWith(TOTAL_ROWS + ","),
-                            "末行数据 id 应为 " + TOTAL_ROWS + "，实际：" + lines[TOTAL_ROWS]);
+                    try (Workbook workbook = WorkbookFactory.create(new ByteArrayInputStream(content))) {
+                        Sheet sheet = workbook.getSheetAt(0);
+                        assertEquals(TOTAL_ROWS + 1, sheet.getPhysicalNumberOfRows());
+                        assertEquals(1.0, sheet.getRow(1).getCell(0).getNumericCellValue());
+                        assertEquals(TOTAL_ROWS, sheet.getRow(TOTAL_ROWS).getCell(0).getNumericCellValue());
+                    }
                 });
-        // 游标分批拉取在 CSV 格式下同样生效
-        assertEquals(EXPECTED_QUERY_COUNT, TestConfig.csvCursorQueryCount.get(),
-                TOTAL_ROWS + " 条数据/batchSize=" + BATCH_SIZE
-                        + "，应查询 " + EXPECTED_QUERY_COUNT + " 次（含最后一次空查询）");
+        assertEquals(EXPECTED_QUERY_COUNT, TestConfig.legacyTypeQueryCount.get());
     }
 
     @Test
@@ -194,6 +190,93 @@ public class CursorExportIntegrationTest {
                 });
     }
 
+    @ParameterizedTest
+    @CsvSource({"/nullable-cursor-desc/export, 7", "/nullable-cursor-desc-two/export, 4"})
+    @DisplayName("双 DESC 导出应逐组保留 null 且完整、有序、有限结束")
+    void shouldExportNullableCursorDescending(String endpoint, int queryCount) throws Exception {
+        assertNullableCursorExport(endpoint, queryCount,
+                Arrays.asList("3:30", "3:20", "3:", "2:10", "2:0", "2:", "1:"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"/nullable-cursor-asc/export, 7", "/nullable-cursor-asc-two/export, 4"})
+    @DisplayName("双 ASC 导出应在 null 后继续同组记录且无漏数重复")
+    void shouldExportNullableCursorAscending(String endpoint, int queryCount) throws Exception {
+        assertNullableCursorExport(endpoint, queryCount,
+                Arrays.asList("1:", "2:", "2:0", "2:10", "3:", "3:20", "3:30"));
+    }
+
+    @Test
+    void shouldBindDateCursorAndRemoveNestedSortAndLimitParameters() throws Exception {
+        mockMvc.perform(get("/dated-cursor/export")).andExpect(status().isOk()).andExpect(result -> {
+            try (Workbook workbook = WorkbookFactory.create(
+                    new ByteArrayInputStream(result.getResponse().getContentAsByteArray()))) {
+                Sheet sheet = workbook.getSheetAt(0);
+                List<Integer> ids = new ArrayList<>();
+                for (int i = 1; i <= sheet.getLastRowNum(); i++) {
+                    ids.add((int) sheet.getRow(i).getCell(1).getNumericCellValue());
+                }
+                assertEquals(Arrays.asList(4, 3, 2, 1), ids);
+            }
+        });
+    }
+
+    @Test
+    void shouldRejectDuplicateCursorAtBatchBoundaryBeforeWriting() {
+        Exception error = assertThrows(Exception.class, () -> mockMvc.perform(get("/duplicate-cursor/export")));
+        assertTrue(NestedExceptionUtils.getMostSpecificCause(error).getMessage().contains("完整游标必须唯一"));
+    }
+
+    @Test
+    void shouldRejectUnsupportedUnionBeforeExecutingOriginalSql() {
+        Exception error = assertThrows(Exception.class, () -> mockMvc.perform(get("/unsupported-cursor/export")));
+        assertTrue(NestedExceptionUtils.getMostSpecificCause(error).getMessage().contains("不支持 UNION"));
+    }
+
+    private void assertNullableCursorExport(String endpoint, int queryCount, List<String> expected) throws Exception {
+        TestConfig.nullableCursorQueryCount.set(0);
+        mockMvc.perform(get(endpoint))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Content-Type", containsString("spreadsheetml")))
+                .andExpect(result -> {
+                    try (Workbook workbook = WorkbookFactory.create(
+                            new ByteArrayInputStream(result.getResponse().getContentAsByteArray()))) {
+                        Sheet sheet = workbook.getSheetAt(0);
+                        DataFormatter formatter = new DataFormatter();
+                        List<String> actual = new ArrayList<>();
+                        for (int i = 1; i <= sheet.getLastRowNum(); i++) {
+                            Row row = sheet.getRow(i);
+                            actual.add(formatter.formatCellValue(row.getCell(0)) + ":"
+                                    + formatter.formatCellValue(row.getCell(1)));
+                        }
+                        assertEquals(expected, actual);
+                    }
+                });
+        assertEquals(queryCount, TestConfig.nullableCursorQueryCount.get());
+    }
+
+    @Data
+    public static class DatedCursorVO {
+        @ExcelProperty(value = "创建时间", index = 0)
+        @CursorField(value = "created_at", order = 0)
+        private Date createdAt;
+
+        @ExcelProperty(value = "ID", index = 1)
+        @CursorField(value = "id", order = 1)
+        private Long id;
+    }
+
+    @Data
+    public static class NullableCursorVO {
+        @ExcelProperty("主游标")
+        @CursorField(value = "main_id", order = 0)
+        private Long mainId;
+
+        @ExcelProperty("副游标")
+        @CursorField(value = "secondary_id", order = 1)
+        private Long secondaryId;
+    }
+
     /**
      * 测试专用上下文：提供 /cursor-demo 接口并记录调用次数。
      */
@@ -213,10 +296,9 @@ public class CursorExportIntegrationTest {
          */
         static final ThreadLocal<Integer> mismatchQueryCount = ThreadLocal.withInitial(() -> 0);
 
-        /**
-         * 记录 {@code /cursor-demo-csv} 被拦截器驱动执行查询的次数
-         */
-        static final ThreadLocal<Integer> csvCursorQueryCount = ThreadLocal.withInitial(() -> 0);
+        static final ThreadLocal<Integer> legacyTypeQueryCount = ThreadLocal.withInitial(() -> 0);
+
+        static final ThreadLocal<Integer> nullableCursorQueryCount = ThreadLocal.withInitial(() -> 0);
 
         @Autowired
         private CursorDemoMapper cursorDemoMapper;
@@ -228,11 +310,55 @@ public class CursorExportIntegrationTest {
             return cursorDemoMapper.selectAll();
         }
 
-        @GetMapping("/cursor-demo-csv")
-        @ExportExcel(fileName = "游标CSV导出", batchSize = 10, limit = 200, type = ExportType.CSV)
-        public List<CursorDemoVO> cursorDemoCsv() {
-            csvCursorQueryCount.set(csvCursorQueryCount.get() + 1);
+        @GetMapping("/cursor-demo-legacy-type")
+        @ExportExcel(fileName = "游标兼容导出", batchSize = 10, limit = 200, type = ExportType.CSV)
+        public List<CursorDemoVO> cursorDemoLegacyType() {
+            legacyTypeQueryCount.set(legacyTypeQueryCount.get() + 1);
             return cursorDemoMapper.selectAll();
+        }
+
+        @GetMapping("/dated-cursor")
+        @ExportExcel(batchSize = 1)
+        public List<DatedCursorVO> datedCursor() {
+            return cursorDemoMapper.selectDatedCursor(1, 5, 1, 1);
+        }
+
+        @GetMapping("/duplicate-cursor")
+        @ExportExcel(batchSize = 1)
+        public List<NullableCursorVO> duplicateCursor() {
+            return cursorDemoMapper.selectDuplicateCursor();
+        }
+
+        @GetMapping("/unsupported-cursor")
+        @ExportExcel(batchSize = 1)
+        public List<CursorDemoVO> unsupportedCursor() {
+            return cursorDemoMapper.selectUnsupportedUnion();
+        }
+
+        @GetMapping("/nullable-cursor-desc")
+        @ExportExcel(batchSize = 1, limit = 20)
+        public List<NullableCursorVO> nullableCursorDescending() {
+            nullableCursorQueryCount.set(nullableCursorQueryCount.get() + 1);
+            return cursorDemoMapper.selectNullableCursorDescending();
+        }
+
+        @GetMapping("/nullable-cursor-desc-two")
+        @ExportExcel(batchSize = 2, limit = 20)
+        public List<NullableCursorVO> nullableCursorDescendingTwo() {
+            return nullableCursorDescending();
+        }
+
+        @GetMapping("/nullable-cursor-asc")
+        @ExportExcel(batchSize = 1, limit = 20)
+        public List<NullableCursorVO> nullableCursorAscending() {
+            nullableCursorQueryCount.set(nullableCursorQueryCount.get() + 1);
+            return cursorDemoMapper.selectNullableCursorAscending();
+        }
+
+        @GetMapping("/nullable-cursor-asc-two")
+        @ExportExcel(batchSize = 2, limit = 20)
+        public List<NullableCursorVO> nullableCursorAscendingTwo() {
+            return nullableCursorAscending();
         }
 
         /**

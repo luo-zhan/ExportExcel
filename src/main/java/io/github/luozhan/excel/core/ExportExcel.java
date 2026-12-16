@@ -11,7 +11,6 @@ import java.lang.annotation.*;
  * <p>3.在返回VO中的属性上使用@ExcelProperty注解配置列名（和EasyExcel一样），如果有些属性不需要导出，在类上标记@ExcelIgnoreUnannotated 注解
  * <p>4.支持方法返回参数类型：List、IPage(MyBatis-Plus)、Page(Spring Data)等分页对象，其他类型需要自定义Converter并注入spring（参考SpringPageDataConverter）
  * <p>5.默认最大导出1万条数据，数据量太大会有深分页性能问题，建议在VO字段上标注 @CursorField 启用游标分页，并通过limit调整阈值
- * <p>6.超大数据量导出建议配置 type = {@link ExportType#CSV}：csv边查边写真正流式传输，避免xlsx全部查完才响应导致的网关超时(504)，且无Excel的104万行上限
  * <p>注：该组件生成excel会分批查询流式导出，内存占用很小，不必担心jvm压力
  *
  * @author luozhan
@@ -46,9 +45,16 @@ public @interface ExportExcel {
     int batchSize() default 1000;
 
     /**
-     * 导出文件格式，默认Excel(xlsx)
-     * 超大数据量建议使用CSV：边查边写真正流式传输，避免网关空闲超时(504)，且无行数上限，可配合调大limit使用
+     * @deprecated 仅保留用于兼容旧版本配置，实际导出统一为 XLSX。
      */
+    @Deprecated
     ExportType type() default ExportType.EXCEL;
+
+    /**
+     * 异步导出模式，默认跟随全局配置 export.excel.async
+     * <p>异步模式下导出接口立即返回 {"taskId":"xxx"}，后台线程完成查询与写文件，
+     * 前端通过 GET /export-excel/progress/{taskId} 轮询进度，成功后从 downloadUrl 下载文件
+     */
+    ExportAsyncMode async() default ExportAsyncMode.GLOBAL;
 
 }

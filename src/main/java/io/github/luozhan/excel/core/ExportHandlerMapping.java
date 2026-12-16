@@ -1,9 +1,9 @@
 package io.github.luozhan.excel.core;
 
 import lombok.AllArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
+import org.springframework.web.method.HandlerMethod;
 import org.springframework.web.servlet.HandlerExecutionChain;
 import org.springframework.web.servlet.HandlerMapping;
 import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping;
@@ -19,7 +19,6 @@ import javax.servlet.http.HttpServletRequest;
  * @author LuoZhan
  *
  */
-@Slf4j
 @Order(Ordered.LOWEST_PRECEDENCE - 100)
 @AllArgsConstructor
 public class ExportHandlerMapping implements HandlerMapping {
@@ -45,11 +44,17 @@ public class ExportHandlerMapping implements HandlerMapping {
         // 继续丢给requestMappingHandlerMapping处理
         HandlerExecutionChain chain = requestMappingHandlerMapping.getHandler(wrappedRequest);
         if (chain == null) {
-            log.error("原始接口 {} 不存在，跳过导出处理，请求url：{}", originalPath, request.getRequestURL());
             return null;
         }
-        log.info("📤 导出请求转发成功：{} → 映射到原生接口 {}", path, originalPath);
-        // 标记当前请求为导出请求，属性随请求自动销毁，无需显式清理
+        Object handler = chain.getHandler();
+        if (!(handler instanceof HandlerMethod)) {
+            handler = wrappedRequest.getAttribute(BEST_MATCHING_HANDLER_ATTRIBUTE);
+        }
+        if (!(handler instanceof HandlerMethod)
+                || !((HandlerMethod) handler).hasMethodAnnotation(ExportExcel.class)) {
+            return null;
+        }
+        wrappedRequest.applyAttributes(request);
         ExcelContext.activate(request);
         return chain;
     }

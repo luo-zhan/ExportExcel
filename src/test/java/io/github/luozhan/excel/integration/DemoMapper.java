@@ -23,6 +23,12 @@ public interface DemoMapper {
     @Select("SELECT " + COLUMNS + " FROM demo_user ORDER BY employee_no LIMIT #{size} OFFSET #{offset}")
     List<SimpleDemoVO> selectPage(@Param("offset") long offset, @Param("size") long size);
 
+    /**
+     * 模拟数据权限拼 SQL：只查询指定部门的数据
+     */
+    @Select("SELECT " + COLUMNS + " FROM demo_user WHERE department = #{department} ORDER BY employee_no")
+    List<SimpleDemoVO> selectByDepartment(@Param("department") String department);
+
     @Select("SELECT " + COLUMNS + " FROM demo_user WHERE 1 = 0")
     List<SimpleDemoVO> selectEmpty();
 }

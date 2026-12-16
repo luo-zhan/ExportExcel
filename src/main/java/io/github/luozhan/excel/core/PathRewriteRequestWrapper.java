@@ -6,6 +6,12 @@ import org.springframework.web.util.ServletRequestPathUtils;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletRequestWrapper;
 import java.net.URI;
+import java.util.Collections;
+import java.util.Enumeration;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * 路径重写请求包装器
@@ -15,30 +21,54 @@ import java.net.URI;
  */
 public class PathRewriteRequestWrapper extends HttpServletRequestWrapper {
 
-    private final String PATH_ATTRIBUTE = ServletRequestPathUtils.class.getName() + ".PATH";
-
     private final String rewrittenPath;
+    private final Map<String, Object> attributes = new HashMap<>();
+    private final Set<String> removedAttributes = new HashSet<>();
 
     public PathRewriteRequestWrapper(HttpServletRequest request, String rewrittenPath) {
         super(request);
         this.rewrittenPath = rewrittenPath;
-        rewriteRequestPath(request, rewrittenPath);
+        if (ServletRequestPathUtils.hasParsedRequestPath(request)) {
+            ServletRequestPathUtils.setParsedRequestPath(
+                    RequestPath.parse(URI.create(getRequestURI()), getContextPath()), this);
+        }
     }
 
-    /**
-     * 重写缓存的RequestPath对象
-     */
-    private void rewriteRequestPath(HttpServletRequest request, String rewrittenPath) {
-        // 获取原始缓存的RequestPath
-        RequestPath originalRequestPath = (RequestPath) request.getAttribute(PATH_ATTRIBUTE);
-        if (originalRequestPath == null) {
-            // 如果没有缓存（AntPathMatcher模式），直接返回null
-            return;
+    @Override
+    public Object getAttribute(String name) {
+        if (removedAttributes.contains(name)) {
+            return null;
         }
-        String fullNewPath = request.getContextPath() + rewrittenPath;
-        // 更新请求属性中的缓存值，spring通过这个获取请求路径
-        RequestPath newPath = RequestPath.parse(URI.create(fullNewPath), request.getContextPath());
-        request.setAttribute(PATH_ATTRIBUTE, newPath);
+        return attributes.containsKey(name) ? attributes.get(name) : super.getAttribute(name);
+    }
+
+    @Override
+    public Enumeration<String> getAttributeNames() {
+        Set<String> names = new HashSet<>(Collections.list(super.getAttributeNames()));
+        names.removeAll(removedAttributes);
+        names.addAll(attributes.keySet());
+        return Collections.enumeration(names);
+    }
+
+    @Override
+    public void setAttribute(String name, Object value) {
+        if (value == null) {
+            removeAttribute(name);
+        } else {
+            removedAttributes.remove(name);
+            attributes.put(name, value);
+        }
+    }
+
+    @Override
+    public void removeAttribute(String name) {
+        attributes.remove(name);
+        removedAttributes.add(name);
+    }
+
+    void applyAttributes(HttpServletRequest request) {
+        removedAttributes.forEach(request::removeAttribute);
+        attributes.forEach(request::setAttribute);
     }
 
     @Override

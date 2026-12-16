@@ -18,12 +18,12 @@
 - **注解驱动**：Controller 方法标注 `@ExportExcel` 即可启用导出
 - **零侵入**：前端在原有 URL 后追加 `/export`，无需新增接口
 - **分批流式导出**：自动识别分页参数，分批查询并流式写入 Excel，内存占用低
-- **CSV 流式导出**：`type = CSV` 即可切换为 CSV 格式，边查边写真正流式传输，避免大数据量导出时网关超时(504)
 - **自适应列宽**：根据表头和单元格内容自动调整列宽
 - **多框架支持**：返回类型支持 `List`、MyBatis-Plus `IPage`、Spring Data `Page`；入参分页支持 MyBatis-Plus `IPage` 及自定义分页
   DTO
 - **复用 Swagger 注解**：支持读取 `@ApiModelProperty` 或 `@Schema` 作为列名，减少重复配置
 - **游标分页**：支持单字段 / 多字段复合游标分页，自动改写 SQL，避免深分页问题
+- **异步导出（可选）**：一键切换为「返回任务ID + 后台生成文件 + 进度轮询」，彻底避免大数据量导出时的长连接超时
 - **可扩展**：支持自定义响应转换器、分页参数处理器、单元格写处理器、数据转换器
 
 ## 环境要求
@@ -122,29 +122,13 @@ GET /page/export?fileName=员工数据报表
 | `sheetName` | Sheet 名称                                     | `"sheet1"` |
 | `limit`     | 导出数据量上限，超过时抛异常终止（分批导出会在 Sheet 内写入终止提示）       | `10000`    |
 | `batchSize` | 分批查询时每批数量，仅在方法有分页参数或启用游标分页时生效                | `1000`     |
-| `type`      | 导出文件格式，`EXCEL`(xlsx) 或 `CSV`（详见下文「CSV 流式导出」） | `EXCEL`    |
+| `type`      | 已弃用，仅保留用于兼容旧版本配置，实际导出统一为 XLSX | `EXCEL`    |
+| `async`     | 异步导出模式：`GLOBAL` 跟随全局配置、`SYNC` 强制同步、`ASYNC` 强制异步（详见下文「异步导出」） | `GLOBAL`   |
 
 > 数据量较大时建议启用下面的「游标分页」，避免深分页问题。
-
-## CSV 流式导出（推荐超大数据量场景）
-
-xlsx 是 zip 压缩格式，只有在全部数据写完时才向响应流输出字节，导出耗时较长时网关可能因空闲超时报 504。
-配置 `type = ExportType.CSV` 后组件会边查边写、每批写完立即推送字节到客户端，连接持续有数据流动，彻底规避网关超时：
-
-```java
-
-@GetMapping("/page")
-@ExportExcel(type = ExportType.CSV, limit = 1000000)
-public IPage<DemoVO> page(IPage<DemoVO> pageRequest, QueryDTO query) {
-  return demoService.list(pageRequest, query);
-}
-```
-
-说明：
-
-- 导出文件为 `.csv`，自动附带 UTF-8 BOM，Excel 双击打开中文不乱码
-- 列名配置（`@ExcelProperty` / Swagger 注解）、自定义数据转换器、游标分页均与 Excel 导出完全通用
-- CSV 无 Excel 的 104 万行上限，可配合调大 `limit` 导出百万级数据（建议同时启用游标分页）
+>
+> 分页入参请使用**具体类型**（如 MyBatis-Plus 的 `Page`）。若声明为接口 `IPage`，启用 Spring Data Web 的项目会把它当作
+> Projection 参数代理（backing map 为 `HashMap`），分页参数与 `total` 的行为不可控。
 
 ## 游标分页导出（推荐大数据量场景）
 
@@ -164,17 +148,17 @@ public class UserVO {
 }
 ```
 
-Controller 方法无需特殊代码，组件会自动把 lastId 作为字面量拼入 SQL（首次查询无 `WHERE` 条件）：
+Controller 方法无需特殊代码，组件会自动添加游标条件，由 MyBatis 绑定上一批的末行键。以 `batchSize = 1000`、原查询无 `WHERE` 为例：
 
 ```sql
 -- 首次查询
-SELECT...FROM user
-ORDER BY id ASC LIMIT 1000
+SELECT ... FROM user
+ORDER BY id ASC LIMIT 1001
 
 -- 后续查询
-SELECT...FROM user
-WHERE id > 1000
-ORDER BY id ASC LIMIT 1000
+SELECT ... FROM user
+WHERE id > ?
+ORDER BY id ASC LIMIT 1001
 ```
 
 ### 指定数据库列名 / 表别名前缀
@@ -206,25 +190,26 @@ public class UserVO {
 }
 ```
 
-组件会生成（首次查询无 `WHERE` 条件）：
+以 `batchSize = 1000`、无原始条件为例：
 
 ```sql
 -- 首次查询
-SELECT...FROM user
-ORDER BY create_time ASC, id ASC LIMIT 1000
+SELECT ... FROM user
+ORDER BY create_time ASC, id ASC LIMIT 1001
 
 -- 后续查询
-SELECT...FROM user
-WHERE (create_time, id) > ('2024-01-01 10:00:00', 1000)
-ORDER BY create_time ASC, id ASC LIMIT 1000
+SELECT ... FROM user
+WHERE (create_time, id) > (?, ?)
+ORDER BY create_time ASC, id ASC LIMIT 1001
 ```
 
-### 兼容原始 ORDER BY 方向
+游标值（包括日期）由 MyBatis 绑定。每批多读一条，用于检查批次边界是否重复及判断是否还有下一批；每批最多写出 `batchSize` 条。
 
-拦截器会自动解析原始 SQL 的 `ORDER BY` 字段：
+### 排序要求
 
-- 匹配到 `@CursorField` 中的字段时，自动识别升 / 降序并统一所有游标字段方向；
-- 未匹配到时会抛出异常，提示需要在 `@CursorField` 中配置该字段。
+- 原 SQL 无 `ORDER BY` 时，按全部声明字段升序排序。
+- 有 `ORDER BY` 时，前几项必须按声明顺序列出完整游标，方向统一为 `ASC` 或 `DESC`。完整游标之后的排序项不参与翻页，会被移除。
+- 不支持混合方向、偏离默认顺序的空值排序、顶层集合查询（如 `UNION`）或顶层聚合；不支持的目标 SQL 会在执行前报错。
 
 ### VO 与 Mapper 返回类型不一致
 
@@ -241,10 +226,140 @@ public class UserVO {
 
 ### 注意事项
 
-- 游标字段需为可比较、有序且有索引的列
-- 启用后原查询的 `ORDER BY` 会被覆盖为按游标字段排序
+- 游标字段应有对应索引，字段组合必须在**最终查询结果**中唯一。运行时重复检查只作防护，不能替代数据库约束。
+- 主游标非空；仅双字段游标允许副字段为 `NULL`，同一个主值下最多一条。采用 MySQL/H2 默认顺序（升序 `NULL` 在前，降序在后）。
 - 仅在导出场景生效，普通 API 调用零影响
 - 需要项目已配置 MyBatis（`SqlSessionFactory`）；未配置时自动降级为传统分页
+
+## 异步导出（可选，避免长连接超时）
+
+同步导出会让浏览器一直等待文件生成，数据量大时容易触发网关超时。开启异步导出后，导出接口**立即返回任务ID**，后台线程完成查询与写文件，前端轮询进度、完成后再下载。
+
+### 开启方式
+
+全局开启（默认关闭，保持原有同步文件流行为）：
+
+```yaml
+export:
+  excel:
+    async: true
+```
+
+也可以按接口覆盖全局配置：
+
+```java
+@GetMapping("/page")
+@ExportExcel(async = ExportAsyncMode.ASYNC)   // 当前接口强制异步
+public IPage<DemoVO> page(IPage<DemoVO> pageRequest, QueryDTO query) {
+    return demoService.list(pageRequest, query);
+}
+```
+
+`ExportAsyncMode.SYNC` 则用于在全局异步时让某个接口继续返回文件流。
+
+### 接口行为
+
+触发方式不变，仍然是原 URL 追加 `/export`，但响应体变为任务信息（同时包含轮询与下载地址）：
+
+```json
+{
+  "taskId": "8f1d2c3b4a5e6f708192a3b4c5d6e7f8",
+  "status": "PENDING",
+  "fileName": "导出数据-20261204153012345.xlsx",
+  "contentType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  "totalRows": -1,
+  "exportedRows": 0,
+  "progress": null,
+  "downloadUrl": "/export-excel/download/8f1d2c3b4a5e6f708192a3b4c5d6e7f8",
+  "progressUrl": "/export-excel/progress/8f1d2c3b4a5e6f708192a3b4c5d6e7f8",
+  "errorMessage": null,
+  "createTime": 1764833412345,
+  "costMillis": 0
+}
+```
+
+组件自动注册两个接口：
+
+| 接口 | 说明 |
+| --- | --- |
+| `GET /export-excel/progress/{taskId}` | 任务状态与进度：`progress = exportedRows / totalRows`（0~1），总数未知时为 `null` |
+| `GET /export-excel/download/{taskId}` | 任务成功后下载文件；任务尚未成功时返回 409 |
+
+进度查询和下载都只允许任务提交者。不属于当前身份、已过期或不存在的任务一律返回 404。默认使用 Servlet 登录身份；匿名导出绑定提交会话，轮询和下载需携带同一会话。宿主可注册自定义 `ExportTaskOwnerResolver`（例如同时纳入租户和用户 ID）；多租户身份不全局唯一时需要自定义，不能只用用户名。
+
+任务状态：`PENDING` → `RUNNING` → `SUCCESS` / `FAILED`。每批写入后刷新进度，文件流成功关闭后才对外发布 `SUCCESS`。
+
+### 总数与进度
+
+- **有分页入参**（`IPage` / `Page`）：首次查询开启 count 拿到总数（MyBatis-Plus 以 `total >= 0` 判定是否 count），
+  统计完成后立即关闭 count，后续批次不受影响；
+- **游标分页 + 有分页入参**：先用 `LIMIT 1` 的探针查询拿总数（此时 SQL 尚未被游标改写，count 结果准确）；
+- **游标分页 + 无分页入参**（纯游标）：在不改写业务 SQL 的前提下无法得到总数，`totalRows` 为 -1、`progress` 为 `null`，
+  前端可改用 `exportedRows` 展示已导出条数；
+- **全量 `List` 导出**：查询完成后以列表大小作为总数。
+
+### 配置项
+
+| 配置 | 说明 | 默认值 |
+| --- | --- | --- |
+| `export.excel.async` | 全局异步开关 | `false` |
+| `export.excel.timeout` | 任务超时时间，超时置为 FAILED 并中断执行线程 | `30m` |
+| `export.excel.task-ttl` | 任务与文件保留时长，过期自动清理 | `24h` |
+| `export.excel.storage-dir` | 文件存储目录 | `${java.io.tmpdir}/export-excel` |
+| `export.excel.core-pool-size` / `max-pool-size` / `queue-capacity` | 异步线程池参数 | `2` / `4` / `200` |
+| `export.excel.max-tasks` | 单实例登记上限，包括 TTL 内已完成的任务 | `1000` |
+| `export.excel.sweep-interval` | 超时与过期巡检间隔 | `30s` |
+
+线程池在首次提交任务时初始化。默认本地文件目录由组件独占：重启后仍按 TTL 清理遗留文件，不会恢复已丢失的任务登记。
+
+### 数据权限与上下文透传
+
+如果项目通过 AOP 在请求线程查询数据权限并写入 ThreadLocal（接口内部再从上下文取权限拼 SQL），异步导出必须把这段上下文带到任务线程，
+否则后台查询拿不到权限：轻则抛异常，重则静默越权导出全量数据。
+
+组件会把容器内所有 `TaskDecorator` Bean 组合后应用到导出线程池，且它的 `decorate()` 在**提交任务的请求线程**执行，
+因此可以在 `decorate()` 中捕获 ThreadLocal 并在任务线程还原：
+
+```java
+@Bean
+public TaskDecorator dataPermissionTaskDecorator() {
+    return runnable -> {
+        DataScope scope = DataScopeContext.get();   // 提交线程（请求线程）捕获
+        if (scope == null) {
+            return runnable;
+        }
+        return () -> {
+            DataScopeContext.set(scope);
+            try {
+                runnable.run();
+            } finally {
+                DataScopeContext.clear();
+            }
+        };
+    };
+}
+```
+
+各类数据权限实现的适配方式：
+
+| 实现方式 | 异步导出是否可用 | 说明 |
+| --- | --- | --- |
+| AOP 外层 + ThreadLocal（接口内部读上下文拼 SQL） | 需透传 | 后台会重新经过 Spring 代理；仅在原请求线程建立的权限上下文须通过 `TaskDecorator` 透传 |
+| AOP 在 Service 层（切面链内层） | 通常可用 | 后台仍会执行，所需安全上下文也必须在任务线程可用 |
+| `@DataScope` 类注解直接修改方法参数 | 取决于入参 | 提交时绑定的 DTO 值会复制，后台不会复用原参数对象 |
+| MyBatis 拦截器读 ThreadLocal 拼 SQL | 需透传 | 拦截器在任务线程执行，透传 ThreadLocal 后同样生效 |
+
+> **强烈建议**：数据权限 AOP / 拦截器把「上下文为空」处理为**快速失败**，而不是跳过权限条件，
+> 避免异步场景静默越权。使用 Spring Security 时，可注册 `TaskDecorator`，用 `DelegatingSecurityContextRunnable` 包装任务以透传安全上下文。
+
+### 异步导出的注意事项
+
+- 异步线程通过 Spring 代理重放 Controller。已绑定的 `@RequestBody` DTO 不会重复读取；后台可读取快照中的参数、请求头、主体名称和安全标量属性，但不能读取原请求体、访问 Servlet 会话或向原响应写入；依赖这些能力的接口用同步导出。
+- 任务状态保存在内存中；进度查询和下载必须路由到任务所在实例。共享文件存储不共享任务状态。
+- 租户 / 登录等 ThreadLocal 上下文如需透传，注册标准 `TaskDecorator` Bean 即可（组件会自动应用）；
+- 文件默认落本地临时目录，接入 OSS 只需实现 `ExportFileStorage` 并注册为 Bean；
+- 全局统一响应包装器不会污染任务信息响应体：组件内置 advice 以最低优先级最后写入任务 JSON；
+- 进度 / 下载接口会经过应用自身的安全过滤器，需按需在网关或权限配置中放行。
 
 ## 支持的返回类型
 
@@ -315,7 +430,23 @@ public LongToStringConverter longToStringConverter() {
 
 ## 试用
 
-下载源码后启动 [`SampleApplication`](src/test/java/io/github/luozhan/excel/sample/SampleApplication.java)，访问：
+### 可视化 Demo（模拟数据，无需数据库）
+
+```bash
+./run-demo.sh
+```
+
+打开 http://localhost:18080/ ，页面提供两个按钮：
+
+- **同步导出**：浏览器等待约 5 秒后直接下载 5,000 行 Excel，期间无进度反馈；
+- **异步导出**：立即返回任务 ID，进度条按 `exportedRows / totalRows` 实时刷新
+  （每批 200 条、每批 sleep 200ms 模拟数据库慢查询，共 25 批），完成后出现下载按钮。
+
+也可在 IDEA 中直接运行 [`DemoApplication`](src/test/java/io/github/luozhan/excel/demo/DemoApplication.java)（test 源码目录）。
+
+### 业务示例（H2 数据库）
+
+启动 [`SampleApplication`](src/test/java/io/github/luozhan/excel/sample/SampleApplication.java)，访问：
 
 ```
 http://localhost:8080/list/export
@@ -332,7 +463,8 @@ http://localhost:8080/page/export
 
 1. `ExportHandlerMapping` 拦截以 `/export` 结尾的请求，将路径重写为原始接口路径后交给 Spring MVC 处理；
 2. `ExportExcelAspect` 在方法执行前后接管响应，根据返回类型分批查询数据；
-3. 游标分页模式下，通过 ThreadLocal 与 MyBatis 拦截器协作，自动改写目标 SQL，对业务代码和普通查询零影响。
+3. 游标分页模式下，通过 ThreadLocal 与 MyBatis 拦截器协作，自动改写目标 SQL，对业务代码和普通查询零影响；
+4. 异步模式下，切面把输出目标从响应流切换为任务文件，并在每批写入后刷新任务进度，由 `ExportTaskManager` 负责超时与过期清理。
 
 ## 许可证
 
